@@ -218,7 +218,7 @@ def procesar_con_duckdb():
             ) TO '{prov_dir}/lista_local.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
         """)
 
-       con.execute(f"""
+        con.execute(f"""
             COPY (
                 SELECT
                     p.ean,
