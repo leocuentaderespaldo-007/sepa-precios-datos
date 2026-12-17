@@ -1,11 +1,39 @@
 import os
+import ssl
 import json
 import zipfile
 import requests
+from requests.adapters import HTTPAdapter
+import urllib3
 import duckdb
 
-# API oficial de Datos Argentina para el dataset de Precios Claros - Base SEPA
-API_DATASET_URL = "https://produccion.gob.ar"
+# Desactivar advertencias de certificados antiguos de sitios .gob.ar
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+# Adaptador SSL para servidores del Estado con cifrado TLS antiguo
+class GobArSSLAdapter(HTTPAdapter):
+    def init_poolmanager(self, *args, **kwargs):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.set_ciphers("DEFAULT@SECLEVEL=1")
+        kwargs["ssl_context"] = ctx
+        return super().init_poolmanager(*args, **kwargs)
+
+def crear_sesion_gob():
+    s = requests.Session()
+    s.mount("https://", GobArSSLAdapter())
+    s.headers.update({"User-Agent": "Mozilla/5.0 (compatible; SEPA-Pipeline/1.0)"})
+    return s
+
+sesion = crear_sesion_gob()
+
+# Endpoints oficiales CKAN (Datos Argentina y Producción)
+APIS_SEPA = [
+    "https://produccion.gob.ar",
+    "https://datos.gob.ar"
+]
+
 ZIP_PATH = "/tmp/sepa.zip"
 EXTRACT_DIR = "/tmp/sepa_data"
 OUTPUT_DIR = "data"
@@ -16,19 +44,30 @@ os.makedirs(f"{OUTPUT_DIR}/nacional", exist_ok=True)
 os.makedirs(f"{OUTPUT_DIR}/provincias", exist_ok=True)
 
 def obtener_url_ultimo_zip():
-    print("Consultando API de Datos Argentina...")
-    resp = requests.get(API_DATASET_URL, timeout=60)
-    resp.raise_for_status()
-    datos = resp.json()
+    datos = None
+    for api_url in APIS_SEPA:
+        try:
+            print(f"Consultando API: {api_url}")
+            resp = sesion.get(api_url, timeout=60, verify=False)
+            resp.raise_for_status()
+            datos = resp.json()
+            if datos.get("success"):
+                break
+        except Exception as e:
+            print(f"Fallo en {api_url}: {e}")
+
+    if not datos or not datos.get("success"):
+        raise RuntimeError("No se pudo conectar con ninguna API de Datos Argentina.")
 
     recursos = datos["result"]["resources"]
-    # Filtramos solo los archivos en formato ZIP
-    zips = [r for r in recursos if r.get("format", "").upper() == "ZIP" or r.get("url", "").lower().endswith(".zip")]
+    zips = [
+        r for r in recursos
+        if r.get("format", "").upper() == "ZIP" or r.get("url", "").lower().endswith(".zip")
+    ]
 
     if not zips:
         raise RuntimeError("No se encontraron archivos ZIP en el dataset de SEPA.")
 
-    # Ordenamos por fecha de última modificación o creación para tomar el más reciente
     zips.sort(key=lambda r: r.get("last_modified") or r.get("created") or "", reverse=True)
     ultimo = zips[0]
     return ultimo["url"], ultimo.get("last_modified") or ultimo.get("created") or ultimo["id"]
@@ -46,7 +85,7 @@ def guardar_estado(fecha_recurso, url):
 
 def descargar_y_extraer(url_zip):
     print(f"Descargando ZIP desde: {url_zip}")
-    with requests.get(url_zip, stream=True, timeout=180) as r:
+    with sesion.get(url_zip, stream=True, timeout=240, verify=False) as r:
         r.raise_for_status()
         with open(ZIP_PATH, "wb") as f:
             for chunk in r.iter_content(chunk_size=65536):
@@ -56,7 +95,6 @@ def descargar_y_extraer(url_zip):
     with zipfile.ZipFile(ZIP_PATH, "r") as z:
         z.extractall(EXTRACT_DIR)
 
-    # Descomprimir sub-zips internos (SEPA suele empaquetar cada cadena en su propio ZIP)
     for root, _, files in os.walk(EXTRACT_DIR):
         for file in files:
             if file.lower().endswith(".zip"):
@@ -71,7 +109,6 @@ def procesar_con_duckdb():
     con.execute("SET memory_limit='4GB';")
     con.execute("SET threads=4;")
 
-    # 1. Leer sucursales
     con.execute(f"""
         CREATE TABLE sucursales AS
         SELECT DISTINCT
@@ -85,25 +122,23 @@ def procesar_con_duckdb():
         WHERE sucursales_provincia IS NOT NULL;
     """)
 
-    # 2. Tabla de corredores productivos
     con.execute("""
         CREATE TABLE corredores AS
         SELECT * FROM (VALUES
-            ('AR-B', 'CENTRO_IND'), -- Buenos Aires
-            ('AR-C', 'CENTRO_IND'), -- CABA
-            ('AR-X', 'CENTRO_IND'), -- Córdoba
-            ('AR-S', 'CENTRO_IND'), -- Santa Fe
-            ('AR-N', 'NEA_ORIGEN'), -- Misiones
-            ('AR-W', 'NEA_ORIGEN'), -- Corrientes
-            ('AR-T', 'NOA_ORIGEN'), -- Tucumán
-            ('AR-A', 'NOA_ORIGEN'), -- Salta
-            ('AR-Y', 'NOA_ORIGEN'), -- Jujuy
-            ('AR-M', 'CUYO_ORIGEN'),-- Mendoza
-            ('AR-J', 'CUYO_ORIGEN') -- San Juan
+            ('AR-B', 'CENTRO_IND'),
+            ('AR-C', 'CENTRO_IND'),
+            ('AR-X', 'CENTRO_IND'),
+            ('AR-S', 'CENTRO_IND'),
+            ('AR-N', 'NEA_ORIGEN'),
+            ('AR-W', 'NEA_ORIGEN'),
+            ('AR-T', 'NOA_ORIGEN'),
+            ('AR-A', 'NOA_ORIGEN'),
+            ('AR-Y', 'NOA_ORIGEN'),
+            ('AR-M', 'CUYO_ORIGEN'),
+            ('AR-J', 'CUYO_ORIGEN')
         ) AS t(provincia, corredor);
     """)
 
-    # 3. Leer precios y cruzar con sucursales
     con.execute(f"""
         CREATE TABLE precios_raw AS
         SELECT
@@ -125,7 +160,6 @@ def procesar_con_duckdb():
           AND LENGTH(TRIM(CAST(p.id_producto AS VARCHAR))) BETWEEN 8 AND 14;
     """)
 
-    # 4. Generar archivo nacional (Precios de lista sin ofertas en zonas productoras)
     con.execute(f"""
         CREATE TABLE ref_nacional AS
         SELECT
@@ -141,7 +175,6 @@ def procesar_con_duckdb():
         COPY ref_nacional TO '{OUTPUT_DIR}/nacional/referencia_origen.json' (FORMAT JSON, ARRAY true);
     """)
 
-    # 5. Generar archivos por provincia
     con.execute("""
         CREATE TABLE lista_provincial AS
         SELECT
