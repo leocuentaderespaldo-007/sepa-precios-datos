@@ -218,7 +218,7 @@ def procesar_con_duckdb():
 
         COPY ref_nacional TO '{OUTPUT_DIR}/nacional/referencia_origen.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
     """)
-con.execute("""
+    con.execute("""
         CREATE TABLE lista_provincial AS
         SELECT
             p.provincia,
