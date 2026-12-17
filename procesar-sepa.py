@@ -97,13 +97,16 @@ def procesar_con_duckdb():
     con.execute("SET memory_limit='4GB';")
     con.execute("SET threads=4;")
 
+    cols_suc = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_csv_auto('{EXTRACT_DIR}/**/sucursales.csv', union_by_name=true, ignore_errors=true) LIMIT 1").fetchall()}
+    col_bandera_suc = "banderas_descripcion" if "banderas_descripcion" in cols_suc else "''"
+
     con.execute(f"""
         CREATE TABLE sucursales AS
         SELECT DISTINCT
             id_comercio,
             id_bandera,
             id_sucursal,
-            TRIM(COALESCE(banderas_descripcion, '') || ' ' || COALESCE(sucursales_nombre, '')) AS nombre_sucursal,
+            TRIM(COALESCE({col_bandera_suc}, '') || ' ' || COALESCE(sucursales_nombre, '')) AS nombre_sucursal,
             sucursales_localidad AS localidad,
             CASE
                 WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-B', 'BUENOS AIRES') THEN 'AR-B'
@@ -138,6 +141,26 @@ def procesar_con_duckdb():
 
     con.execute("DELETE FROM sucursales WHERE provincia IS NULL;")
 
+    try:
+        con.execute(f"""
+            CREATE TABLE comercios AS
+            SELECT DISTINCT
+                id_comercio,
+                id_bandera,
+                TRIM(COALESCE(comercio_bandera_nombre, comercio_razon_social, '')) AS cadena
+            FROM read_csv_auto('{EXTRACT_DIR}/**/comercio.csv', union_by_name=true, ignore_errors=true);
+
+            UPDATE sucursales
+            SET nombre_sucursal = TRIM(c.cadena || ' - ' || sucursales.nombre_sucursal)
+            FROM comercios c
+            WHERE sucursales.id_comercio = c.id_comercio
+              AND sucursales.id_bandera = c.id_bandera
+              AND c.cadena <> ''
+              AND POSITION(LOWER(c.cadena) IN LOWER(sucursales.nombre_sucursal)) = 0;
+        """)
+    except Exception as e:
+        print(f"Aviso: no se pudo cruzar comercio.csv ({e}), se mantiene sucursales_nombre.")
+
     con.execute("""
         CREATE TABLE corredores AS
         SELECT * FROM (VALUES
@@ -155,14 +178,18 @@ def procesar_con_duckdb():
         ) AS t(provincia, corredor);
     """)
 
+    cols_prod = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_csv_auto('{EXTRACT_DIR}/**/productos.csv', union_by_name=true, ignore_errors=true) LIMIT 1").fetchall()}
+    expr_promo = "TRY_CAST(p.productos_precio_unitario_promo1 AS DOUBLE)" if "productos_precio_unitario_promo1" in cols_prod else "NULL::DOUBLE"
+    expr_leyenda = "TRIM(CAST(p.productos_leyenda_promo1 AS VARCHAR))" if "productos_leyenda_promo1" in cols_prod else "NULL::VARCHAR"
+
     con.execute(f"""
         CREATE TABLE precios_raw AS
         SELECT
             LPAD(TRIM(CAST(p.id_producto AS VARCHAR)), 13, '0') AS ean,
             ANY_VALUE(p.productos_descripcion) OVER (PARTITION BY p.id_producto) AS descripcion,
             CAST(p.productos_precio_lista AS DOUBLE) AS precio_lista,
-            TRY_CAST(p.productos_precio_unitario_promo1 AS DOUBLE) AS precio_promo,
-            TRIM(CAST(p.productos_leyenda_promo1 AS VARCHAR)) AS leyenda_promo,
+            {expr_promo} AS precio_promo,
+            {expr_leyenda} AS leyenda_promo,
             s.provincia,
             COALESCE(c.corredor, 'INTERIOR') AS corredor,
             s.nombre_sucursal,
@@ -191,8 +218,7 @@ def procesar_con_duckdb():
 
         COPY ref_nacional TO '{OUTPUT_DIR}/nacional/referencia_origen.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
     """)
-
-    con.execute("""
+con.execute("""
         CREATE TABLE lista_provincial AS
         SELECT
             p.provincia,
