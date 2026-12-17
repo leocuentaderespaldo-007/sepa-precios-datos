@@ -21,6 +21,8 @@ os.makedirs(f"{OUTPUT_DIR}/provincias", exist_ok=True)
 def descargar_con_curl(url, destino=None):
     cmd = [
         "curl", "-sS", "-L", "-k",
+        "--http1.1",
+        "--retry", "3",
         "--tlsv1.2",
         "--ciphers", "DEFAULT:@SECLEVEL=1",
         "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
