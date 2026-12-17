@@ -30,8 +30,8 @@ sesion = crear_sesion_gob()
 
 # Endpoints oficiales CKAN (Datos Argentina y Producción)
 APIS_SEPA = [
-    "https://produccion.gob.ar",
-    "https://datos.gob.ar"
+    "https://datos.gob.ar/api/3/action/package_show?id=produccion-precios-claros---base-sepa",
+    "https://datos.produccion.gob.ar/api/3/action/package_show?id=sepa-precios"
 ]
 
 ZIP_PATH = "/tmp/sepa.zip"
