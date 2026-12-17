@@ -1,34 +1,9 @@
 import os
-import ssl
 import json
 import zipfile
-import requests
-from requests.adapters import HTTPAdapter
-import urllib3
+import subprocess
 import duckdb
 
-# Desactivar advertencias de certificados antiguos de sitios .gob.ar
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
-# Adaptador SSL para servidores del Estado con cifrado TLS antiguo
-class GobArSSLAdapter(HTTPAdapter):
-    def init_poolmanager(self, *args, **kwargs):
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        ctx.set_ciphers("DEFAULT@SECLEVEL=1")
-        kwargs["ssl_context"] = ctx
-        return super().init_poolmanager(*args, **kwargs)
-
-def crear_sesion_gob():
-    s = requests.Session()
-    s.mount("https://", GobArSSLAdapter())
-    s.headers.update({"User-Agent": "Mozilla/5.0 (compatible; SEPA-Pipeline/1.0)"})
-    return s
-
-sesion = crear_sesion_gob()
-
-# Endpoints oficiales CKAN (Datos Argentina y Producción)
 APIS_SEPA = [
     "https://datos.gob.ar/api/3/action/package_show?id=produccion-precios-claros---base-sepa",
     "https://datos.produccion.gob.ar/api/3/action/package_show?id=sepa-precios"
@@ -43,15 +18,33 @@ os.makedirs(EXTRACT_DIR, exist_ok=True)
 os.makedirs(f"{OUTPUT_DIR}/nacional", exist_ok=True)
 os.makedirs(f"{OUTPUT_DIR}/provincias", exist_ok=True)
 
+def descargar_con_curl(url, destino=None):
+    cmd = [
+        "curl", "-sS", "-L", "-k",
+        "--tlsv1.2",
+        "--ciphers", "DEFAULT:@SECLEVEL=1",
+        "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "--connect-timeout", "30",
+        "--max-time", "300",
+        url
+    ]
+    if destino:
+        cmd.extend(["-o", destino])
+        subprocess.run(cmd, check=True)
+        return None
+    else:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        return res.stdout
+
 def obtener_url_ultimo_zip():
     datos = None
     for api_url in APIS_SEPA:
         try:
             print(f"Consultando API: {api_url}")
-            resp = sesion.get(api_url, timeout=60, verify=False)
-            resp.raise_for_status()
-            datos = resp.json()
+            raw_json = descargar_con_curl(api_url)
+            datos = json.loads(raw_json)
             if datos.get("success"):
+                print("Conexión exitosa con la API.")
                 break
         except Exception as e:
             print(f"Fallo en {api_url}: {e}")
@@ -85,11 +78,7 @@ def guardar_estado(fecha_recurso, url):
 
 def descargar_y_extraer(url_zip):
     print(f"Descargando ZIP desde: {url_zip}")
-    with sesion.get(url_zip, stream=True, timeout=240, verify=False) as r:
-        r.raise_for_status()
-        with open(ZIP_PATH, "wb") as f:
-            for chunk in r.iter_content(chunk_size=65536):
-                f.write(chunk)
+    descargar_con_curl(url_zip, destino=ZIP_PATH)
 
     print("Descomprimiendo archivo principal...")
     with zipfile.ZipFile(ZIP_PATH, "r") as z:
@@ -102,7 +91,6 @@ def descargar_y_extraer(url_zip):
                 destino_sub = os.path.join(root, file[:-4])
                 with zipfile.ZipFile(sub_zip, "r") as sz:
                     sz.extractall(destino_sub)
-
 def procesar_con_duckdb():
     print("Iniciando procesamiento con DuckDB...")
     con = duckdb.connect(database=":memory:")
@@ -117,10 +105,38 @@ def procesar_con_duckdb():
             id_sucursal,
             sucursales_nombre AS nombre_sucursal,
             sucursales_localidad AS localidad,
-            TRIM(sucursales_provincia) AS provincia
+            CASE
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-B', 'BUENOS AIRES') THEN 'AR-B'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-C', 'CABA', 'CAPITAL FEDERAL', 'CIUDAD AUTONOMA DE BUENOS AIRES') THEN 'AR-C'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-K', 'CATAMARCA') THEN 'AR-K'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-H', 'CHACO') THEN 'AR-H'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-U', 'CHUBUT') THEN 'AR-U'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-X', 'CORDOBA', 'CÓRDOBA') THEN 'AR-X'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-W', 'CORRIENTES') THEN 'AR-W'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-E', 'ENTRE RIOS', 'ENTRE RÍOS') THEN 'AR-E'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-P', 'FORMOSA') THEN 'AR-P'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-Y', 'JUJUY') THEN 'AR-Y'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-L', 'LA PAMPA') THEN 'AR-L'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-F', 'LA RIOJA') THEN 'AR-F'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-M', 'MENDOZA') THEN 'AR-M'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-N', 'MISIONES') THEN 'AR-N'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-Q', 'NEUQUEN', 'NEUQUÉN') THEN 'AR-Q'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-R', 'RIO NEGRO', 'RÍO NEGRO') THEN 'AR-R'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-A', 'SALTA') THEN 'AR-A'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-J', 'SAN JUAN') THEN 'AR-J'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-D', 'SAN LUIS') THEN 'AR-D'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-Z', 'SANTA CRUZ') THEN 'AR-Z'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-S', 'SANTA FE') THEN 'AR-S'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-G', 'SANTIAGO DEL ESTERO') THEN 'AR-G'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-V', 'TIERRA DEL FUEGO') THEN 'AR-V'
+                WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-T', 'TUCUMAN', 'TUCUMÁN') THEN 'AR-T'
+                ELSE NULL
+            END AS provincia
         FROM read_csv_auto('{EXTRACT_DIR}/**/sucursales.csv', union_by_name=true, ignore_errors=true)
         WHERE sucursales_provincia IS NOT NULL;
     """)
+
+    con.execute("DELETE FROM sucursales WHERE provincia IS NULL;")
 
     con.execute("""
         CREATE TABLE corredores AS
@@ -172,7 +188,7 @@ def procesar_con_duckdb():
         GROUP BY ean
         HAVING COUNT(*) >= 15;
 
-        COPY ref_nacional TO '{OUTPUT_DIR}/nacional/referencia_origen.json' (FORMAT JSON, ARRAY true);
+        COPY ref_nacional TO '{OUTPUT_DIR}/nacional/referencia_origen.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
     """)
 
     con.execute("""
@@ -198,32 +214,35 @@ def procesar_con_duckdb():
                 SELECT ean, precio_lista_local, brecha_vs_origen_pct, bocas_relevadas
                 FROM lista_provincial
                 WHERE provincia = '{prov}'
-            ) TO '{prov_dir}/lista_local.json' (FORMAT JSON, ARRAY true);
+            ) TO '{prov_dir}/lista_local.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
         """)
 
         con.execute(f"""
             COPY (
                 SELECT
                     p.ean,
-                    p.descripcion AS nombre,
+                    MAX(p.descripcion) AS nombre,
                     p.nombre_sucursal AS comercio,
                     p.localidad,
-                    p.precio_lista,
-                    COALESCE(p.precio_promo, p.precio_lista) AS precio_oferta,
+                    MIN(p.precio_lista) AS precio_lista,
+                    MIN(COALESCE(p.precio_promo, p.precio_lista)) AS precio_oferta,
                     l.precio_lista_local AS precio_habitual_plaza,
-                    ROUND(((l.precio_lista_local - COALESCE(p.precio_promo, p.precio_lista)) / NULLIF(l.precio_lista_local, 0)) * 100, 1) AS ahorro_pct
+                    ROUND(((l.precio_lista_local - MIN(COALESCE(p.precio_promo, p.precio_lista))) / NULLIF(l.precio_lista_local, 0)) * 100, 1) AS ahorro_pct
                 FROM precios_raw p
                 JOIN lista_provincial l ON p.provincia = l.provincia AND p.ean = l.ean
                 WHERE p.provincia = '{prov}'
                   AND (
                       (p.precio_promo IS NOT NULL AND p.precio_promo > 0 AND p.precio_promo < p.precio_lista)
-                      OR (p.precio_lista < l.precio_lista_local * 0.88)
+                      OR (p.precio_lista < l.precio_lista_local * 0.85)
                   )
+                GROUP BY p.ean, p.nombre_sucursal, p.localidad, l.precio_lista_local
+                HAVING ahorro_pct >= 15.0
                 ORDER BY ahorro_pct DESC
-            ) TO '{prov_dir}/radar_ofertas.json' (FORMAT JSON, ARRAY true);
+                LIMIT 5000
+            ) TO '{prov_dir}/radar_ofertas.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
         """)
 
-    print(f"Listo. Se actualizaron {len(provincias)} provincias.")
+    print(f"Listo. Se actualizaron {len(provincias)} provincias en formato .json.gz.")
 
 if __name__ == "__main__":
     url_zip, fecha_recurso = obtener_url_ultimo_zip()
