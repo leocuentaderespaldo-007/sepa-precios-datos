@@ -230,7 +230,7 @@ con.execute("""
         JOIN ref_nacional n ON p.ean = n.ean
         GROUP BY p.provincia, p.ean, n.precio_base_origen;
     """)
-provincias = [r[0] for r in con.execute("SELECT DISTINCT provincia FROM lista_provincial").fetchall()]
+    provincias = [r[0] for r in con.execute("SELECT DISTINCT provincia FROM lista_provincial").fetchall()]
     for prov in provincias:
         prov_dir = f"{OUTPUT_DIR}/provincias/{prov}"
         os.makedirs(prov_dir, exist_ok=True)
