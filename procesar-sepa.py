@@ -1,35 +1,202 @@
-name: Actualizar Precios SEPA
+import os
+import json
+import zipfile
+import requests
+import duckdb
 
-on:
-  schedule:
-    # Revisa cada 2 horas entre las 07:00 y las 17:00 hora Argentina (10:00 a 20:00 UTC)
-    - cron: '0 10,12,14,16,18,20 * * *'
-  workflow_dispatch:
+# API oficial de Datos Argentina para el dataset de Precios Claros - Base SEPA
+API_DATASET_URL = "https://produccion.gob.ar"
+ZIP_PATH = "/tmp/sepa.zip"
+EXTRACT_DIR = "/tmp/sepa_data"
+OUTPUT_DIR = "data"
+ESTADO_FILE = f"{OUTPUT_DIR}/ultima_actualizacion.json"
 
-permissions:
-  contents: write
+os.makedirs(EXTRACT_DIR, exist_ok=True)
+os.makedirs(f"{OUTPUT_DIR}/nacional", exist_ok=True)
+os.makedirs(f"{OUTPUT_DIR}/provincias", exist_ok=True)
 
-jobs:
-  procesar:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Clonar repositorio
-        uses: actions/checkout@v4
+def obtener_url_ultimo_zip():
+    print("Consultando API de Datos Argentina...")
+    resp = requests.get(API_DATASET_URL, timeout=60)
+    resp.raise_for_status()
+    datos = resp.json()
 
-      - name: Configurar Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+    recursos = datos["result"]["resources"]
+    # Filtramos solo los archivos en formato ZIP
+    zips = [r for r in recursos if r.get("format", "").upper() == "ZIP" or r.get("url", "").lower().endswith(".zip")]
 
-      - name: Instalar dependencias (DuckDB y Requests)
-        run: pip install -r requirements.txt
+    if not zips:
+        raise RuntimeError("No se encontraron archivos ZIP en el dataset de SEPA.")
 
-      - name: Ejecutar script SEPA
-        run: python procesar_sepa.py
+    # Ordenamos por fecha de última modificación o creación para tomar el más reciente
+    zips.sort(key=lambda r: r.get("last_modified") or r.get("created") or "", reverse=True)
+    ultimo = zips[0]
+    return ultimo["url"], ultimo.get("last_modified") or ultimo.get("created") or ultimo["id"]
 
-      - name: Guardar archivos JSON en GitHub
-        run: |
-          git config --local user.email "github-actions[bot]@https://github.com"
-          git config --local user.name "github-actions[bot]"
-          git add data/
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Actualización automática SEPA" && git push)
+def ya_fue_procesado(fecha_recurso):
+    if not os.path.exists(ESTADO_FILE):
+        return False
+    with open(ESTADO_FILE, "r", encoding="utf-8") as f:
+        estado = json.load(f)
+    return estado.get("ultima_fecha") == fecha_recurso
+
+def guardar_estado(fecha_recurso, url):
+    with open(ESTADO_FILE, "w", encoding="utf-8") as f:
+        json.dump({"ultima_fecha": fecha_recurso, "url_procesada": url}, f, indent=2)
+
+def descargar_y_extraer(url_zip):
+    print(f"Descargando ZIP desde: {url_zip}")
+    with requests.get(url_zip, stream=True, timeout=180) as r:
+        r.raise_for_status()
+        with open(ZIP_PATH, "wb") as f:
+            for chunk in r.iter_content(chunk_size=65536):
+                f.write(chunk)
+
+    print("Descomprimiendo archivo principal...")
+    with zipfile.ZipFile(ZIP_PATH, "r") as z:
+        z.extractall(EXTRACT_DIR)
+
+    # Descomprimir sub-zips internos (SEPA suele empaquetar cada cadena en su propio ZIP)
+    for root, _, files in os.walk(EXTRACT_DIR):
+        for file in files:
+            if file.lower().endswith(".zip"):
+                sub_zip = os.path.join(root, file)
+                destino_sub = os.path.join(root, file[:-4])
+                with zipfile.ZipFile(sub_zip, "r") as sz:
+                    sz.extractall(destino_sub)
+
+def procesar_con_duckdb():
+    print("Iniciando procesamiento con DuckDB...")
+    con = duckdb.connect(database=":memory:")
+    con.execute("SET memory_limit='4GB';")
+    con.execute("SET threads=4;")
+
+    # 1. Leer sucursales
+    con.execute(f"""
+        CREATE TABLE sucursales AS
+        SELECT DISTINCT
+            id_comercio,
+            id_bandera,
+            id_sucursal,
+            sucursales_nombre AS nombre_sucursal,
+            sucursales_localidad AS localidad,
+            TRIM(sucursales_provincia) AS provincia
+        FROM read_csv_auto('{EXTRACT_DIR}/**/sucursales.csv', union_by_name=true, ignore_errors=true)
+        WHERE sucursales_provincia IS NOT NULL;
+    """)
+
+    # 2. Tabla de corredores productivos
+    con.execute("""
+        CREATE TABLE corredores AS
+        SELECT * FROM (VALUES
+            ('AR-B', 'CENTRO_IND'), -- Buenos Aires
+            ('AR-C', 'CENTRO_IND'), -- CABA
+            ('AR-X', 'CENTRO_IND'), -- Córdoba
+            ('AR-S', 'CENTRO_IND'), -- Santa Fe
+            ('AR-N', 'NEA_ORIGEN'), -- Misiones
+            ('AR-W', 'NEA_ORIGEN'), -- Corrientes
+            ('AR-T', 'NOA_ORIGEN'), -- Tucumán
+            ('AR-A', 'NOA_ORIGEN'), -- Salta
+            ('AR-Y', 'NOA_ORIGEN'), -- Jujuy
+            ('AR-M', 'CUYO_ORIGEN'),-- Mendoza
+            ('AR-J', 'CUYO_ORIGEN') -- San Juan
+        ) AS t(provincia, corredor);
+    """)
+
+    # 3. Leer precios y cruzar con sucursales
+    con.execute(f"""
+        CREATE TABLE precios_raw AS
+        SELECT
+            LPAD(TRIM(CAST(p.id_producto AS VARCHAR)), 13, '0') AS ean,
+            ANY_VALUE(p.productos_descripcion) OVER (PARTITION BY p.id_producto) AS descripcion,
+            CAST(p.productos_precio_lista AS DOUBLE) AS precio_lista,
+            TRY_CAST(p.productos_precio_referencia AS DOUBLE) AS precio_promo,
+            s.provincia,
+            COALESCE(c.corredor, 'INTERIOR') AS corredor,
+            s.nombre_sucursal,
+            s.localidad
+        FROM read_csv_auto('{EXTRACT_DIR}/**/productos.csv', union_by_name=true, ignore_errors=true) p
+        JOIN sucursales s
+          ON p.id_comercio = s.id_comercio
+         AND p.id_bandera = s.id_bandera
+         AND p.id_sucursal = s.id_sucursal
+        LEFT JOIN corredores c ON s.provincia = c.provincia
+        WHERE CAST(p.productos_precio_lista AS DOUBLE) > 10
+          AND LENGTH(TRIM(CAST(p.id_producto AS VARCHAR))) BETWEEN 8 AND 14;
+    """)
+
+    # 4. Generar archivo nacional (Precios de lista sin ofertas en zonas productoras)
+    con.execute(f"""
+        CREATE TABLE ref_nacional AS
+        SELECT
+            ean,
+            MAX(descripcion) AS nombre,
+            ROUND(QUANTILE_CONT(precio_lista, 0.25) FILTER (WHERE corredor = 'CENTRO_IND'), 2) AS ref_centro,
+            ROUND(QUANTILE_CONT(precio_lista, 0.25) FILTER (WHERE corredor IN ('NEA_ORIGEN', 'NOA_ORIGEN', 'CUYO_ORIGEN')), 2) AS ref_regional,
+            ROUND(QUANTILE_CONT(precio_lista, 0.15), 2) AS precio_base_origen
+        FROM precios_raw
+        GROUP BY ean
+        HAVING COUNT(*) >= 15;
+
+        COPY ref_nacional TO '{OUTPUT_DIR}/nacional/referencia_origen.json' (FORMAT JSON, ARRAY true);
+    """)
+
+    # 5. Generar archivos por provincia
+    con.execute("""
+        CREATE TABLE lista_provincial AS
+        SELECT
+            p.provincia,
+            p.ean,
+            ROUND(MEDIAN(p.precio_lista), 2) AS precio_lista_local,
+            ROUND(((MEDIAN(p.precio_lista) - n.precio_base_origen) / NULLIF(n.precio_base_origen, 0)) * 100, 1) AS brecha_vs_origen_pct,
+            COUNT(*) AS bocas_relevadas
+        FROM precios_raw p
+        JOIN ref_nacional n ON p.ean = n.ean
+        GROUP BY p.provincia, p.ean, n.precio_base_origen;
+    """)
+
+    provincias = [r[0] for r in con.execute("SELECT DISTINCT provincia FROM lista_provincial").fetchall()]
+    for prov in provincias:
+        prov_dir = f"{OUTPUT_DIR}/provincias/{prov}"
+        os.makedirs(prov_dir, exist_ok=True)
+
+        con.execute(f"""
+            COPY (
+                SELECT ean, precio_lista_local, brecha_vs_origen_pct, bocas_relevadas
+                FROM lista_provincial
+                WHERE provincia = '{prov}'
+            ) TO '{prov_dir}/lista_local.json' (FORMAT JSON, ARRAY true);
+        """)
+
+        con.execute(f"""
+            COPY (
+                SELECT
+                    p.ean,
+                    p.descripcion AS nombre,
+                    p.nombre_sucursal AS comercio,
+                    p.localidad,
+                    p.precio_lista,
+                    COALESCE(p.precio_promo, p.precio_lista) AS precio_oferta,
+                    l.precio_lista_local AS precio_habitual_plaza,
+                    ROUND(((l.precio_lista_local - COALESCE(p.precio_promo, p.precio_lista)) / NULLIF(l.precio_lista_local, 0)) * 100, 1) AS ahorro_pct
+                FROM precios_raw p
+                JOIN lista_provincial l ON p.provincia = l.provincia AND p.ean = l.ean
+                WHERE p.provincia = '{prov}'
+                  AND (
+                      (p.precio_promo IS NOT NULL AND p.precio_promo > 0 AND p.precio_promo < p.precio_lista)
+                      OR (p.precio_lista < l.precio_lista_local * 0.88)
+                  )
+                ORDER BY ahorro_pct DESC
+            ) TO '{prov_dir}/radar_ofertas.json' (FORMAT JSON, ARRAY true);
+        """)
+
+    print(f"Listo. Se actualizaron {len(provincias)} provincias.")
+
+if __name__ == "__main__":
+    url_zip, fecha_recurso = obtener_url_ultimo_zip()
+    if ya_fue_procesado(fecha_recurso):
+        print(f"Sin cambios: la lista ({fecha_recurso}) ya fue procesada anteriormente.")
+    else:
+        descargar_y_extraer(url_zip)
+        procesar_con_duckdb()
+        guardar_estado(fecha_recurso, url_zip)
