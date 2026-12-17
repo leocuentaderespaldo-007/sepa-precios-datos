@@ -181,8 +181,10 @@ def procesar_con_duckdb():
     """)
 
     cols_prod = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_csv_auto('{EXTRACT_DIR}/**/productos.csv', union_by_name=true, ignore_errors=true) LIMIT 1").fetchall()}
-    expr_promo = "TRY_CAST(p.productos_precio_unitario_promo1 AS DOUBLE)" if "productos_precio_unitario_promo1" in cols_prod else "NULL::DOUBLE"
-    expr_leyenda = "TRIM(CAST(p.productos_leyenda_promo1 AS VARCHAR))" if "productos_leyenda_promo1" in cols_prod else "NULL::VARCHAR"
+    expr_p1 = "TRY_CAST(p.productos_precio_unitario_promo1 AS DOUBLE)" if "productos_precio_unitario_promo1" in cols_prod else "NULL::DOUBLE"
+    expr_p2 = "TRY_CAST(p.productos_precio_unitario_promo2 AS DOUBLE)" if "productos_precio_unitario_promo2" in cols_prod else "NULL::DOUBLE"
+    expr_l1 = "NULLIF(TRIM(CAST(p.productos_leyenda_promo1 AS VARCHAR)), '')" if "productos_leyenda_promo1" in cols_prod else "NULL::VARCHAR"
+    expr_l2 = "NULLIF(TRIM(CAST(p.productos_leyenda_promo2 AS VARCHAR)), '')" if "productos_leyenda_promo2" in cols_prod else "NULL::VARCHAR"
 
     con.execute(f"""
         CREATE TABLE precios_raw AS
@@ -190,8 +192,10 @@ def procesar_con_duckdb():
             LPAD(TRIM(CAST(p.id_producto AS VARCHAR)), 13, '0') AS ean,
             ANY_VALUE(p.productos_descripcion) OVER (PARTITION BY p.id_producto) AS descripcion,
             CAST(p.productos_precio_lista AS DOUBLE) AS precio_lista,
-            {expr_promo} AS precio_promo,
-            {expr_leyenda} AS leyenda_promo,
+            {expr_p1} AS promo1,
+            {expr_p2} AS promo2,
+            {expr_l1} AS leyenda1,
+            {expr_l2} AS leyenda2,
             s.provincia,
             COALESCE(c.corredor, 'INTERIOR') AS corredor,
             s.nombre_sucursal,
@@ -204,9 +208,13 @@ def procesar_con_duckdb():
         LEFT JOIN corredores c ON s.provincia = c.provincia
         WHERE CAST(p.productos_precio_lista AS DOUBLE) > 10
           AND LENGTH(TRIM(CAST(p.id_producto AS VARCHAR))) BETWEEN 8 AND 14
+          AND REGEXP_MATCHES(
+              UPPER(COALESCE(p.productos_descripcion, '')),
+              '(GASEOSA|AGUA |JUGO|CERVEZA|VINO|FERNET|APERITIVO|ENERGIZANTE|ISOTONICA|SOD[AE]|AMARG|SIDRA|CHAMPAGNE|WHISKY|VODKA|GIN |RON |LICOR|GALLETIT|ALFAJOR|CHOCOLAT|CARAMEL|CHICLE|GOMIT|TURRON|OBLEA|BOMBOM|BIZCOCH|BUDIN|PAN DULCE|MAGDALENA|VAINILLA|TOSTAD|SNACK|PAPAS FRIT|CHIZITO|PALITO|MANI |YERBA|CAFE|TE |MATE COCIDO|AZUCAR|EDULCORANTE|CACAO|HARINA|ARROZ|FIDEO|PASTA |POLENTA|PURE |ACEITE |VINAGRE|ACETO|SAL |MAYONESA|KETCHUP|MOSTAZA|SALSA |CONDIMENTO|ESPECIA|CALDO|SOPA|ATUN|SARDINA|CABALLA|ARVEJA|CHOCLO|LENTEJA|POROTO|GARBANZO|TOMATE|MERMELADA|DULCE DE LECHE|MIEL|CEREAL|AVENA|GRANOLA|PAN |PREPIZZA|TAPA EMPANADA|TAPA PASCUALINA|LECHE|YOGUR|MANTECA|MARGARINA|CREMA DE LECHE|QUESO|RICOTA|FLAN|POSTRE|DULCE DE BATATA|DULCE DE MEMBRILLO|JAMON|SALAME|MORTADELA|PALETA|SALCHICHA|HAMBURGUESA|MILANESA|POLLO|CARNE|ASADO|CHORIZO|MORCILLA|HUEVO|PAPA |CEBOLLA|ZANAHORIA|LECHUGA|BANANA|MANZANA|NARANJA|MANDARINA|LIMON|FRUTILLA|DURAZNO|PERA |UVA |PALTA|AJO|PIMIENTO|MORRON|ZAPALLO|BATATA|DETERGENTE|LAVANDINA|DESINFECTANTE|JABON|SUAVIZANTE|LIMPIADOR|DESODORANTE|ANTITRANSPIRANTE|SHAMPOO|ACONDICIONADOR|CREMA DENTAL|DENTIFRICO|CEPILLO DENTAL|ENJUAGUE BUCAL|TOALLA FEMENINA|TAMPON|PAÑAL|ALGODON|HISOPO|PAÑUELO|PAPEL HIGIENICO|ROLLO DE COCINA|SERVILLETA|BOLSA RESIDUO|ESPONJA|INSECTICIDA|REPELENTE|ESPIRAL|PRESERVATIVO|ANALGESICO|IBUPROFENO|PARACETAMOL|ASPIRINA|CURITA|ALCOHOL|PERVINox|ALIMENTO PERRO|ALIMENTO GATO)'
+          )
           AND NOT REGEXP_MATCHES(
               UPPER(COALESCE(p.productos_descripcion, '')),
-              '(AURICULAR|PARLANTE|TELEVISOR|SMART TV|CELULAR|NOTEBOOK|TABLET|HELADERA|LAVARROPAS|MICROONDAS|AIRE ACONDICIONADO|VENTILADOR|ESTUFA|CALEFACTOR|SECADOR DE PELO|LICUADORA|BATIDORA|CAFETERA|TOSTADORA|FREIDORA|ASPIRADORA|MOUSE|TECLADO|CABLE USB|CARGADOR|JOYSTICK|IMPRESORA|MOTOSIERRA|TALADRO|AMOLADORA|LIJADORA|DESTORNILLADOR|MARTILLO|PINTURA|ESMALTE|BARNIZ|NEUMATICO|CUBIERTA|LLANTA|ACEITE MOTOR|LAVAPARABRISA|SILICONA AER|BATERIA AUTO|REMERA|PANTALON|JEAN|BUZO|CAMPERA|ZAPATILLA|ZAPATO|OJOTA|SANDALIA|BOXER|CORPIÑO|SABANA|ACOLCHADO|FRAZADA|ALMOHADA|TOALLA|TOALLON|REPASADOR|CORTINA|MANTEL|SILLON|COLCHON|SOMMIER|PLACARD|ESTANTERIA|BICICLETA|MONOPATIN|PILETA LONA|CARPA|GAZEBO|REPOSERA|JUGUETE|MUÑECA|VASO |VASOS |PLATO |PLATOS |COPA |COPAS |TAZA |TAZAS |JARRO |CUBIERTO|TENEDOR|CUCHILLO|CUCHARA|OLLA |SARTEN|CACEROLA|BIFERA|PAVA |TERMO |MATE |BOMBILLA|ASADERA|FUENTE VIDRIO|HERMETICO|TUPPER|ESCURRIDOR|CESTO BASURA|BALDE |MOPA |ESCOBILLON|TENDER|PERCHA|MOCHILA|CARTUCHERA|CARPETA |CUADERNO|RESMA A4|AGENDA |CALCULADORA|LAPICERA|BIROME|MARCADOR|PIEDRAS SANITARIAS|COLLAR PERRO|CORREA PERRO|CAMA MASCOTA)'
+              '(AURICULAR|PARLANTE|RADIO|TELEVISOR|SMART TV|CELULAR|NOTEBOOK|TABLET|HELADERA|LAVARROPAS|MICROONDAS|AIRE ACONDICIONADO|VENTILADOR|ESTUFA|CALEFACTOR|SECADOR|PLANCHA|LICUADORA|BATIDORA|CAFETERA|TOSTADORA|FREIDORA|ASPIRADORA|MOUSE|TECLADO|CABLE|CARGADOR|JOYSTICK|IMPRESORA|MOTOSIERRA|TALADRO|AMOLADORA|LIJADORA|DESTORNILLADOR|MARTILLO|TUBO|CARRETILLA|PINTURA|ESMALTE|BARNIZ|NEUMATICO|CUBIERTA|LLANTA|ACEITE MOTOR|LAVAPARABRISA|SILICONA AER|BATERIA AUTO|REMERA|PANTALON|SHORT|MUSCULOSA|GUARDAPOLVO|JEAN|BUZO|CAMPERA|ZAPATILLA|ZAPATO|OJOTA|SANDALIA|BOXER|CORPIÑO|TELA |SABANA|ACOLCHADO|FRAZADA|ALMOHADA|TOALLA |TOALLON|REPASADOR|CORTINA|MANTEL|SILLON|COLCHON|SOMMIER|PLACARD|ESTANTERIA|BICICLETA|MONOPATIN|PILETA|INFLABLE|BOTE|CARPA|GAZEBO|REPOSERA|VALIJA|MOCHILA|CARTUCHERA|JUGUETE|MUÑECA|GABBY|BUSHI|GLOBO|PULSERA|ADORNO|VASO |VASOS |PLATO |PLATOS |COPA |COPAS |TAZA |TAZAS |JARRO |CUBIERTO|TENEDOR|CUCHILLO|CUCHARA|OLLA |SARTEN|CACEROLA|BIFERA|PAVA |TERMO |BOMBILLA|ASADERA|FUENTE VIDRIO|HERMETICO|TUPPER|ESCURRIDOR|CESTO|BALDE |MOPA |ESCOBILLON|TENDER|PERCHA)'
           );
     """)
 
@@ -252,43 +260,42 @@ def procesar_con_duckdb():
 
         con.execute(f"""
             COPY (
+                WITH ofertas_eval AS (
+                    SELECT
+                        p.ean,
+                        p.descripcion,
+                        p.nombre_sucursal,
+                        p.localidad,
+                        p.precio_lista,
+                        l.precio_lista_local,
+                        LEAST(
+                            p.precio_lista,
+                            CASE WHEN p.promo1 IS NOT NULL AND p.promo1 > (l.precio_lista_local * 0.35) AND p.promo1 < p.precio_lista THEN p.promo1 ELSE 999999999 END,
+                            CASE WHEN p.promo2 IS NOT NULL AND p.promo2 > (l.precio_lista_local * 0.35) AND p.promo2 < p.precio_lista THEN p.promo2 ELSE 999999999 END
+                        ) AS mejor_precio,
+                        COALESCE(
+                            CASE WHEN p.promo2 IS NOT NULL AND p.promo2 > (l.precio_lista_local * 0.35) AND p.promo2 < COALESCE(p.promo1, p.precio_lista) THEN p.leyenda2 ELSE NULL END,
+                            p.leyenda1,
+                            p.leyenda2
+                        ) AS texto_promo
+                    FROM precios_raw p
+                    JOIN lista_provincial l ON p.provincia = l.provincia AND p.ean = l.ean
+                    WHERE p.provincia = '{prov}'
+                )
                 SELECT
-                    p.ean,
-                    MAX(p.descripcion) AS nombre,
-                    p.nombre_sucursal AS comercio,
-                    p.localidad,
-                    MIN(p.precio_lista) AS precio_lista,
-                    MIN(
-                        CASE
-                            WHEN p.precio_promo IS NOT NULL
-                             AND p.precio_promo > (l.precio_lista_local * 0.35)
-                             AND p.precio_promo < p.precio_lista
-                            THEN p.precio_promo
-                            ELSE p.precio_lista
-                        END
-                    ) AS precio_oferta,
-                    MAX(NULLIF(p.leyenda_promo, '')) AS promo_texto,
-                    l.precio_lista_local AS precio_habitual_plaza,
-                    ROUND(
-                        ((l.precio_lista_local - MIN(
-                            CASE
-                                WHEN p.precio_promo IS NOT NULL
-                                 AND p.precio_promo > (l.precio_lista_local * 0.35)
-                                 AND p.precio_promo < p.precio_lista
-                                THEN p.precio_promo
-                                ELSE p.precio_lista
-                            END
-                        )) / NULLIF(l.precio_lista_local, 0)) * 100, 1
-                    ) AS ahorro_pct
-                FROM precios_raw p
-                JOIN lista_provincial l ON p.provincia = l.provincia AND p.ean = l.ean
-                WHERE p.provincia = '{prov}'
-                  AND (
-                      (p.precio_promo IS NOT NULL AND p.precio_promo > (l.precio_lista_local * 0.35) AND p.precio_promo < p.precio_lista)
-                      OR (p.precio_lista < l.precio_lista_local * 0.85 AND p.precio_lista > l.precio_lista_local * 0.35)
-                  )
-                GROUP BY p.ean, p.nombre_sucursal, p.localidad, l.precio_lista_local
-                HAVING ahorro_pct BETWEEN 15.0 AND 65.0
+                    ean,
+                    MAX(descripcion) AS nombre,
+                    nombre_sucursal AS comercio,
+                    localidad,
+                    MIN(precio_lista) AS precio_lista,
+                    MIN(mejor_precio) AS precio_oferta,
+                    MAX(texto_promo) AS promo_texto,
+                    precio_lista_local AS precio_habitual_plaza,
+                    ROUND(((precio_lista_local - MIN(mejor_precio)) / NULLIF(precio_lista_local, 0)) * 100, 1) AS ahorro_pct
+                FROM ofertas_eval
+                WHERE mejor_precio < precio_lista_local * 0.88
+                GROUP BY ean, nombre_sucursal, localidad, precio_lista_local
+                HAVING ahorro_pct BETWEEN 12.0 AND 65.0
                 ORDER BY ahorro_pct DESC
                 LIMIT 5000
             ) TO '{prov_dir}/radar_ofertas.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
