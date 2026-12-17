@@ -103,7 +103,7 @@ def procesar_con_duckdb():
             id_comercio,
             id_bandera,
             id_sucursal,
-            sucursales_nombre AS nombre_sucursal,
+            TRIM(COALESCE(banderas_descripcion, '') || ' ' || COALESCE(sucursales_nombre, '')) AS nombre_sucursal,
             sucursales_localidad AS localidad,
             CASE
                 WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-B', 'BUENOS AIRES') THEN 'AR-B'
@@ -161,7 +161,8 @@ def procesar_con_duckdb():
             LPAD(TRIM(CAST(p.id_producto AS VARCHAR)), 13, '0') AS ean,
             ANY_VALUE(p.productos_descripcion) OVER (PARTITION BY p.id_producto) AS descripcion,
             CAST(p.productos_precio_lista AS DOUBLE) AS precio_lista,
-            TRY_CAST(p.productos_precio_referencia AS DOUBLE) AS precio_promo,
+            TRY_CAST(p.productos_precio_unitario_promo1 AS DOUBLE) AS precio_promo,
+            TRIM(CAST(p.productos_leyenda_promo1 AS VARCHAR)) AS leyenda_promo,
             s.provincia,
             COALESCE(c.corredor, 'INTERIOR') AS corredor,
             s.nombre_sucursal,
@@ -217,7 +218,7 @@ def procesar_con_duckdb():
             ) TO '{prov_dir}/lista_local.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
         """)
 
-        con.execute(f"""
+       con.execute(f"""
             COPY (
                 SELECT
                     p.ean,
@@ -225,18 +226,37 @@ def procesar_con_duckdb():
                     p.nombre_sucursal AS comercio,
                     p.localidad,
                     MIN(p.precio_lista) AS precio_lista,
-                    MIN(COALESCE(p.precio_promo, p.precio_lista)) AS precio_oferta,
+                    MIN(
+                        CASE
+                            WHEN p.precio_promo IS NOT NULL
+                             AND p.precio_promo > (l.precio_lista_local * 0.35)
+                             AND p.precio_promo < p.precio_lista
+                            THEN p.precio_promo
+                            ELSE p.precio_lista
+                        END
+                    ) AS precio_oferta,
+                    MAX(NULLIF(p.leyenda_promo, '')) AS promo_texto,
                     l.precio_lista_local AS precio_habitual_plaza,
-                    ROUND(((l.precio_lista_local - MIN(COALESCE(p.precio_promo, p.precio_lista))) / NULLIF(l.precio_lista_local, 0)) * 100, 1) AS ahorro_pct
+                    ROUND(
+                        ((l.precio_lista_local - MIN(
+                            CASE
+                                WHEN p.precio_promo IS NOT NULL
+                                 AND p.precio_promo > (l.precio_lista_local * 0.35)
+                                 AND p.precio_promo < p.precio_lista
+                                THEN p.precio_promo
+                                ELSE p.precio_lista
+                            END
+                        )) / NULLIF(l.precio_lista_local, 0)) * 100, 1
+                    ) AS ahorro_pct
                 FROM precios_raw p
                 JOIN lista_provincial l ON p.provincia = l.provincia AND p.ean = l.ean
                 WHERE p.provincia = '{prov}'
                   AND (
-                      (p.precio_promo IS NOT NULL AND p.precio_promo > 0 AND p.precio_promo < p.precio_lista)
-                      OR (p.precio_lista < l.precio_lista_local * 0.85)
+                      (p.precio_promo IS NOT NULL AND p.precio_promo > (l.precio_lista_local * 0.35) AND p.precio_promo < p.precio_lista)
+                      OR (p.precio_lista < l.precio_lista_local * 0.85 AND p.precio_lista > l.precio_lista_local * 0.35)
                   )
                 GROUP BY p.ean, p.nombre_sucursal, p.localidad, l.precio_lista_local
-                HAVING ahorro_pct >= 15.0
+                HAVING ahorro_pct BETWEEN 15.0 AND 65.0
                 ORDER BY ahorro_pct DESC
                 LIMIT 5000
             ) TO '{prov_dir}/radar_ofertas.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
