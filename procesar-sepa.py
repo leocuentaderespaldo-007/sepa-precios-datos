@@ -207,144 +207,144 @@ def cargar_lote_en_duckdb(con, extract_dir, tabla_destino):
     """)
     def procesar_con_duckdb(tiene_mayorista):
         print("Iniciando procesamiento con DuckDB (Minorista + Mayorista)...")
-        con = duckdb.connect(database=":memory:")
-        con.execute("SET memory_limit='4GB';")
-        con.execute("SET threads=4;")
-    
-        con.execute("""
-            CREATE TABLE corredores AS
-            SELECT * FROM (VALUES
-                ('AR-B', 'CENTRO_IND'), ('AR-C', 'CENTRO_IND'), ('AR-X', 'CENTRO_IND'), ('AR-S', 'CENTRO_IND'),
-                ('AR-N', 'NEA_ORIGEN'), ('AR-W', 'NEA_ORIGEN'),
-                ('AR-T', 'NOA_ORIGEN'), ('AR-A', 'NOA_ORIGEN'), ('AR-Y', 'NOA_ORIGEN'),
-                ('AR-M', 'CUYO_ORIGEN'), ('AR-J', 'CUYO_ORIGEN')
-            ) AS t(provincia, corredor);
-        """)
-    
-        cargar_lote_en_duckdb(con, EXTRACT_MIN_DIR, "precios_min")
-    
-        if tiene_mayorista:
-            cargar_lote_en_duckdb(con, EXTRACT_MAY_DIR, "precios_may")
-        else:
-            con.execute("CREATE TABLE precios_may AS SELECT * FROM precios_min WHERE 1=0;")
-    
-        con.execute(f"""
-            CREATE TABLE ref_nacional AS
-            WITH may_nac AS (
-                SELECT ean, MAX(descripcion) AS nombre_may, ROUND(QUANTILE_CONT(precio_lista, 0.20), 2) AS precio_mayorista_origen
-                FROM precios_may
-                GROUP BY ean
-            ),
-            min_nac AS (
-                SELECT
-                    ean,
-                    MAX(descripcion) AS nombre,
-                    ROUND(QUANTILE_CONT(precio_lista, 0.25) FILTER (WHERE corredor = 'CENTRO_IND'), 2) AS ref_centro,
-                    ROUND(QUANTILE_CONT(precio_lista, 0.25) FILTER (WHERE corredor IN ('NEA_ORIGEN', 'NOA_ORIGEN', 'CUYO_ORIGEN')), 2) AS ref_regional,
-                    ROUND(QUANTILE_CONT(precio_lista, 0.15), 2) AS precio_base_origen
-                FROM precios_min
-                GROUP BY ean
-                HAVING COUNT(*) >= 3
-            )
-            SELECT
-                COALESCE(m.ean, y.ean) AS ean,
-                COALESCE(m.nombre, y.nombre_may) AS nombre,
-                m.ref_centro,
-                m.ref_regional,
-                COALESCE(m.precio_base_origen, y.precio_mayorista_origen) AS precio_base_origen,
-                y.precio_mayorista_origen
-            FROM min_nac m
-            FULL OUTER JOIN may_nac y ON m.ean = y.ean;
-    
-            COPY ref_nacional TO '{OUTPUT_DIR}/nacional/referencia_origen.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
-        """)
-    
-        con.execute("""
-            CREATE TABLE lista_provincial AS
-            SELECT
-                p.provincia,
-                p.ean,
-                ROUND(MEDIAN(p.precio_lista), 2) AS precio_lista_local,
-                ROUND(((MEDIAN(p.precio_lista) - n.precio_base_origen) / NULLIF(n.precio_base_origen, 0)) * 100, 1) AS brecha_vs_origen_pct,
-                COUNT(*) AS bocas_relevadas
-            FROM precios_min p
-            JOIN ref_nacional n ON p.ean = n.ean
-            GROUP BY p.provincia, p.ean, n.precio_base_origen;
-        """)
-        provincias = [r[0] for r in con.execute("SELECT DISTINCT provincia FROM lista_provincial UNION SELECT DISTINCT provincia FROM precios_may").fetchall()]
-        for prov in provincias:
-            prov_dir = f"{OUTPUT_DIR}/provincias/{prov}"
-            os.makedirs(prov_dir, exist_ok=True)
-    
-            con.execute(f"""
-                COPY (
-                    SELECT ean, precio_lista_local, brecha_vs_origen_pct, bocas_relevadas
-                    FROM lista_provincial
-                    WHERE provincia = '{prov}'
-                ) TO '{prov_dir}/lista_local.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
+            con = duckdb.connect(database=":memory:")
+            con.execute("SET memory_limit='4GB';")
+            con.execute("SET threads=4;")
+        
+            con.execute("""
+                CREATE TABLE corredores AS
+                SELECT * FROM (VALUES
+                    ('AR-B', 'CENTRO_IND'), ('AR-C', 'CENTRO_IND'), ('AR-X', 'CENTRO_IND'), ('AR-S', 'CENTRO_IND'),
+                    ('AR-N', 'NEA_ORIGEN'), ('AR-W', 'NEA_ORIGEN'),
+                    ('AR-T', 'NOA_ORIGEN'), ('AR-A', 'NOA_ORIGEN'), ('AR-Y', 'NOA_ORIGEN'),
+                    ('AR-M', 'CUYO_ORIGEN'), ('AR-J', 'CUYO_ORIGEN')
+                ) AS t(provincia, corredor);
             """)
-    
+        
+            cargar_lote_en_duckdb(con, EXTRACT_MIN_DIR, "precios_min")
+        
+            if tiene_mayorista:
+                cargar_lote_en_duckdb(con, EXTRACT_MAY_DIR, "precios_may")
+            else:
+                con.execute("CREATE TABLE precios_may AS SELECT * FROM precios_min WHERE 1=0;")
+        
             con.execute(f"""
-                COPY (
-                    SELECT
-                        m.ean,
-                        MAX(m.descripcion) AS nombre,
-                        ARG_MIN(m.nombre_sucursal, m.precio_lista) AS comercio_mayorista,
-                        ARG_MIN(m.localidad, m.precio_lista) AS localidad,
-                        ROUND(MIN(m.precio_lista), 2) AS precio_mayorista_local,
-                        l.precio_lista_local AS precio_minorista_plaza,
-                        ROUND(((l.precio_lista_local - MIN(m.precio_lista)) / NULLIF(l.precio_lista_local, 0)) * 100, 1) AS ahorro_vs_minorista_pct
-                    FROM precios_may m
-                    LEFT JOIN lista_provincial l ON m.provincia = l.provincia AND m.ean = l.ean
-                    WHERE m.provincia = '{prov}'
-                    GROUP BY m.ean, l.precio_lista_local
-                ) TO '{prov_dir}/mayoristas_local.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
-            """)
-    
-            con.execute(f"""
-                COPY (
-                    WITH ofertas_eval AS (
-                        SELECT
-                            p.ean,
-                            p.descripcion,
-                            p.nombre_sucursal,
-                            p.localidad,
-                            p.precio_lista,
-                            l.precio_lista_local,
-                            LEAST(
-                                p.precio_lista,
-                                CASE WHEN p.promo1 IS NOT NULL AND p.promo1 > (l.precio_lista_local * 0.35) AND p.promo1 < p.precio_lista THEN p.promo1 ELSE 999999999 END,
-                                CASE WHEN p.promo2 IS NOT NULL AND p.promo2 > (l.precio_lista_local * 0.35) AND p.promo2 < p.precio_lista THEN p.promo2 ELSE 999999999 END
-                            ) AS mejor_precio,
-                            COALESCE(
-                                CASE WHEN p.promo2 IS NOT NULL AND p.promo2 > (l.precio_lista_local * 0.35) AND p.promo2 < COALESCE(p.promo1, p.precio_lista) THEN p.leyenda2 ELSE NULL END,
-                                p.leyenda1,
-                                p.leyenda2
-                            ) AS texto_promo
-                        FROM precios_min p
-                        JOIN lista_provincial l ON p.provincia = l.provincia AND p.ean = l.ean
-                        WHERE p.provincia = '{prov}'
-                    )
+                CREATE TABLE ref_nacional AS
+                WITH may_nac AS (
+                    SELECT ean, MAX(descripcion) AS nombre_may, ROUND(QUANTILE_CONT(precio_lista, 0.20), 2) AS precio_mayorista_origen
+                    FROM precios_may
+                    GROUP BY ean
+                ),
+                min_nac AS (
                     SELECT
                         ean,
                         MAX(descripcion) AS nombre,
-                        nombre_sucursal AS comercio,
-                        localidad,
-                        MIN(precio_lista) AS precio_lista,
-                        MIN(mejor_precio) AS precio_oferta,
-                        MAX(texto_promo) AS promo_texto,
-                        precio_lista_local AS precio_habitual_plaza,
-                        ROUND(((precio_lista_local - MIN(mejor_precio)) / NULLIF(precio_lista_local, 0)) * 100, 1) AS ahorro_pct
-                    FROM ofertas_eval
-                    WHERE mejor_precio < precio_lista_local * 0.88
-                    GROUP BY ean, nombre_sucursal, localidad, precio_lista_local
-                    HAVING ahorro_pct BETWEEN 12.0 AND 65.0
-                    ORDER BY ahorro_pct DESC
-                    LIMIT 5000
-                ) TO '{prov_dir}/radar_ofertas.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
+                        ROUND(QUANTILE_CONT(precio_lista, 0.25) FILTER (WHERE corredor = 'CENTRO_IND'), 2) AS ref_centro,
+                        ROUND(QUANTILE_CONT(precio_lista, 0.25) FILTER (WHERE corredor IN ('NEA_ORIGEN', 'NOA_ORIGEN', 'CUYO_ORIGEN')), 2) AS ref_regional,
+                        ROUND(QUANTILE_CONT(precio_lista, 0.15), 2) AS precio_base_origen
+                    FROM precios_min
+                    GROUP BY ean
+                    HAVING COUNT(*) >= 3
+                )
+                SELECT
+                    COALESCE(m.ean, y.ean) AS ean,
+                    COALESCE(m.nombre, y.nombre_may) AS nombre,
+                    m.ref_centro,
+                    m.ref_regional,
+                    COALESCE(m.precio_base_origen, y.precio_mayorista_origen) AS precio_base_origen,
+                    y.precio_mayorista_origen
+                FROM min_nac m
+                FULL OUTER JOIN may_nac y ON m.ean = y.ean;
+        
+                COPY ref_nacional TO '{OUTPUT_DIR}/nacional/referencia_origen.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
             """)
-
-    print(f"Listo. Se actualizaron {len(provincias)} provincias con datos minoristas y mayoristas.")
+        
+            con.execute("""
+                CREATE TABLE lista_provincial AS
+                SELECT
+                    p.provincia,
+                    p.ean,
+                    ROUND(MEDIAN(p.precio_lista), 2) AS precio_lista_local,
+                    ROUND(((MEDIAN(p.precio_lista) - n.precio_base_origen) / NULLIF(n.precio_base_origen, 0)) * 100, 1) AS brecha_vs_origen_pct,
+                    COUNT(*) AS bocas_relevadas
+                FROM precios_min p
+                JOIN ref_nacional n ON p.ean = n.ean
+                GROUP BY p.provincia, p.ean, n.precio_base_origen;
+            """)
+            provincias = [r[0] for r in con.execute("SELECT DISTINCT provincia FROM lista_provincial UNION SELECT DISTINCT provincia FROM precios_may").fetchall()]
+            for prov in provincias:
+                prov_dir = f"{OUTPUT_DIR}/provincias/{prov}"
+                os.makedirs(prov_dir, exist_ok=True)
+        
+                con.execute(f"""
+                    COPY (
+                        SELECT ean, precio_lista_local, brecha_vs_origen_pct, bocas_relevadas
+                        FROM lista_provincial
+                        WHERE provincia = '{prov}'
+                    ) TO '{prov_dir}/lista_local.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
+                """)
+        
+                con.execute(f"""
+                    COPY (
+                        SELECT
+                            m.ean,
+                            MAX(m.descripcion) AS nombre,
+                            ARG_MIN(m.nombre_sucursal, m.precio_lista) AS comercio_mayorista,
+                            ARG_MIN(m.localidad, m.precio_lista) AS localidad,
+                            ROUND(MIN(m.precio_lista), 2) AS precio_mayorista_local,
+                            l.precio_lista_local AS precio_minorista_plaza,
+                            ROUND(((l.precio_lista_local - MIN(m.precio_lista)) / NULLIF(l.precio_lista_local, 0)) * 100, 1) AS ahorro_vs_minorista_pct
+                        FROM precios_may m
+                        LEFT JOIN lista_provincial l ON m.provincia = l.provincia AND m.ean = l.ean
+                        WHERE m.provincia = '{prov}'
+                        GROUP BY m.ean, l.precio_lista_local
+                    ) TO '{prov_dir}/mayoristas_local.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
+                """)
+        
+                con.execute(f"""
+                    COPY (
+                        WITH ofertas_eval AS (
+                            SELECT
+                                p.ean,
+                                p.descripcion,
+                                p.nombre_sucursal,
+                                p.localidad,
+                                p.precio_lista,
+                                l.precio_lista_local,
+                                LEAST(
+                                    p.precio_lista,
+                                    CASE WHEN p.promo1 IS NOT NULL AND p.promo1 > (l.precio_lista_local * 0.35) AND p.promo1 < p.precio_lista THEN p.promo1 ELSE 999999999 END,
+                                    CASE WHEN p.promo2 IS NOT NULL AND p.promo2 > (l.precio_lista_local * 0.35) AND p.promo2 < p.precio_lista THEN p.promo2 ELSE 999999999 END
+                                ) AS mejor_precio,
+                                COALESCE(
+                                    CASE WHEN p.promo2 IS NOT NULL AND p.promo2 > (l.precio_lista_local * 0.35) AND p.promo2 < COALESCE(p.promo1, p.precio_lista) THEN p.leyenda2 ELSE NULL END,
+                                    p.leyenda1,
+                                    p.leyenda2
+                                ) AS texto_promo
+                            FROM precios_min p
+                            JOIN lista_provincial l ON p.provincia = l.provincia AND p.ean = l.ean
+                            WHERE p.provincia = '{prov}'
+                        )
+                        SELECT
+                            ean,
+                            MAX(descripcion) AS nombre,
+                            nombre_sucursal AS comercio,
+                            localidad,
+                            MIN(precio_lista) AS precio_lista,
+                            MIN(mejor_precio) AS precio_oferta,
+                            MAX(texto_promo) AS promo_texto,
+                            precio_lista_local AS precio_habitual_plaza,
+                            ROUND(((precio_lista_local - MIN(mejor_precio)) / NULLIF(precio_lista_local, 0)) * 100, 1) AS ahorro_pct
+                        FROM ofertas_eval
+                        WHERE mejor_precio < precio_lista_local * 0.88
+                        GROUP BY ean, nombre_sucursal, localidad, precio_lista_local
+                        HAVING ahorro_pct BETWEEN 12.0 AND 65.0
+                        ORDER BY ahorro_pct DESC
+                        LIMIT 5000
+                    ) TO '{prov_dir}/radar_ofertas.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
+                """)    
+    
+        print(f"Listo. Se actualizaron {len(provincias)} provincias con datos minoristas y mayoristas.")
 
 if __name__ == "__main__":
     url_min, fecha_min = obtener_url_ultimo_zip(APIS_MINORISTA, "Minorista")
