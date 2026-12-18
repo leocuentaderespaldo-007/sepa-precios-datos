@@ -6,8 +6,8 @@ import subprocess
 import duckdb
 
 APIS_MINORISTA = [
-    "https:(barra)(barra)datos(punto)gob(punto)ar(barra)api(barra)3(barra)action(barra)package_show?id=produccion-precios-claros---base-sepa",
-    "https:(barra)(barra)datos(punto)produccion(punto)gob(punto)ar(barra)api(barra)3(barra)action(barra)package_show?id=sepa-precios"
+    "https://datos.gob.ar/api/3/action/package_show?id=produccion-precios-claros---base-sepa",
+    "https://datos.produccion.gob.ar/api/3/action/package_show?id=sepa-precios"
 ]
 
 APIS_MAYORISTA = [
