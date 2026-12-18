@@ -169,17 +169,26 @@ def cargar_lote_en_duckdb(con, extract_dir, tabla_destino):
         pass
 
     cols_prod = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_csv_auto('{extract_dir}/**/productos.csv', union_by_name=true, ignore_errors=true) LIMIT 1").fetchall()}
-    expr_p1 = "TRY_CAST(p.productos_precio_unitario_promo1 AS DOUBLE)" if "productos_precio_unitario_promo1" in cols_prod else "NULL::DOUBLE"
-    expr_p2 = "TRY_CAST(p.productos_precio_unitario_promo2 AS DOUBLE)" if "productos_precio_unitario_promo2" in cols_prod else "NULL::DOUBLE"
+
+    if "productos_precio_lista" in cols_prod:
+        expr_precio = "TRY_CAST(p.productos_precio_lista AS DOUBLE)"
+    elif "precio_unitario_bulto_por_unidad_venta_con_iva" in cols_prod:
+        expr_precio = "TRY_CAST(p.precio_unitario_bulto_por_unidad_venta_con_iva AS DOUBLE)"
+    else:
+        expr_precio = "TRY_CAST(p.precio_bulto_con_iva AS DOUBLE)"
+
+    expr_ean = "COALESCE(NULLIF(TRIM(CAST(p.productos_ean AS VARCHAR)), ''), TRIM(CAST(p.id_producto AS VARCHAR)))" if "productos_ean" in cols_prod else "TRIM(CAST(p.id_producto AS VARCHAR))"
+    expr_p1 = "TRY_CAST(p.productos_precio_unitario_promo1 AS DOUBLE)" if "productos_precio_unitario_promo1" in cols_prod else ("TRY_CAST(p.productos_precio_unitario_con_iva_promo1 AS DOUBLE)" if "productos_precio_unitario_con_iva_promo1" in cols_prod else "NULL::DOUBLE")
+    expr_p2 = "TRY_CAST(p.productos_precio_unitario_promo2 AS DOUBLE)" if "productos_precio_unitario_promo2" in cols_prod else ("TRY_CAST(p.productos_precio_unitario_con_iva_promo2 AS DOUBLE)" if "productos_precio_unitario_con_iva_promo2" in cols_prod else "NULL::DOUBLE")
     expr_l1 = "NULLIF(TRIM(CAST(p.productos_leyenda_promo1 AS VARCHAR)), '')" if "productos_leyenda_promo1" in cols_prod else "NULL::VARCHAR"
     expr_l2 = "NULLIF(TRIM(CAST(p.productos_leyenda_promo2 AS VARCHAR)), '')" if "productos_leyenda_promo2" in cols_prod else "NULL::VARCHAR"
 
     con.execute(f"""
         CREATE TABLE {tabla_destino} AS
         SELECT
-            LPAD(TRIM(CAST(p.id_producto AS VARCHAR)), 13, '0') AS ean,
+            LPAD({expr_ean}, 13, '0') AS ean,
             ANY_VALUE(p.productos_descripcion) OVER (PARTITION BY p.id_producto) AS descripcion,
-            CAST(p.productos_precio_lista AS DOUBLE) AS precio_lista,
+            {expr_precio} AS precio_lista,
             {expr_p1} AS promo1,
             {expr_p2} AS promo2,
             {expr_l1} AS leyenda1,
@@ -194,8 +203,8 @@ def cargar_lote_en_duckdb(con, extract_dir, tabla_destino):
          AND p.id_bandera = s.id_bandera
          AND p.id_sucursal = s.id_sucursal
         LEFT JOIN corredores c ON s.provincia = c.provincia
-        WHERE CAST(p.productos_precio_lista AS DOUBLE) > 10
-          AND LENGTH(TRIM(CAST(p.id_producto AS VARCHAR))) BETWEEN 8 AND 14
+        WHERE {expr_precio} > 10
+          AND LENGTH({expr_ean}) BETWEEN 8 AND 14
           AND REGEXP_MATCHES(
               UPPER(COALESCE(p.productos_descripcion, '')),
               '(GASEOSA|GASEO|AGUA |JUGO|CERVEZA|VINO|FERNET|APERITIVO|ENERGIZANTE|ISOTONICA|SOD[AE]|AMARG|SIDRA|CHAMPAGNE|WHISKY|VODKA|GIN |RON |LICOR|GALLETIT|GALL|ALFAJOR|CHOCOLAT|CHOC|CARAMEL|CHICLE|GOMIT|TURRON|OBLEA|BOMBOM|BIZCOCH|BUDIN|PAN DULCE|MAGDALENA|VAINILLA|TOSTAD|SNACK|PAPAS FRIT|CHIZITO|PALITO|MANI |YERBA|YERB|CAFE|TE |MATE COCIDO|AZUCAR|AZUC|EDULCORANTE|CACAO|HARINA|ARROZ|FIDEO|PASTA |POLENTA|PURE|P\\.TOMATE|ACEITE |VINAGRE|ACETO|SAL |MAYONESA|KETCHUP|MOSTAZA|SALSA |CONDIMENTO|ESPECIA|CALDO|SOPA|ATUN|SARDINA|CABALLA|ARVEJA|CHOCLO|LENTEJA|POROTO|GARBANZO|TOMATE|MERMELADA|DULCE DE LECHE|MIEL|CEREAL|AVENA|GRANOLA|PAN |PREPIZZA|TAPA EMPANADA|TAPA PASCUALINA|LECHE|YOGUR|MANTECA|MARGARINA|CREMA DE LECHE|QUESO|RICOTA|FLAN|POSTRE|DULCE DE BATATA|DULCE DE MEMBRILLO|JAMON|SALAME|MORTADELA|PALETA|SALCHICHA|HAMBURGUESA|MILANESA|POLLO|CARNE|ASADO|CHORIZO|MORCILLA|HUEVO|PAPA |CEBOLLA|ZANAHORIA|LECHUGA|BANANA|MANZANA|NARANJA|MANDARINA|LIMON|FRUTILLA|DURAZNO|PERA |UVA |PALTA|AJO|PIMIENTO|MORRON|ZAPALLO|BATATA|DETERGENTE|DETERG|LAVANDINA|LAVAND|DESINFECTANTE|JABON|SUAVIZANTE|LIMPIADOR|DESODORANTE|DESOD|ANTITRANSPIRANTE|SHAMPOO|SHAMP|ACONDICIONADOR|CREMA DENTAL|DENTIFRICO|CEPILLO DENTAL|ENJUAGUE BUCAL|TOALLA FEMENINA|TAMPON|PAÑAL|ALGODON|HISOPO|PAÑUELO|PAPEL HIGIENICO|ROLLO DE COCINA|SERVILLETA|BOLSA RESIDUO|ESPONJA|INSECTICIDA|REPELENTE|ESPIRAL|PRESERVATIVO|ANALGESICO|IBUPROFENO|PARACETAMOL|ASPIRINA|CURITA|ALCOHOL|PERVINOX|ALIMENTO PERRO|ALIMENTO GATO)'
