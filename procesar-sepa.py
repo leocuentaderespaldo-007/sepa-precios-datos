@@ -11,8 +11,8 @@ APIS_MINORISTA = [
 ]
 
 APIS_MAYORISTA = [
-    "https:(barra)(barra)datos(punto)gob(punto)ar(barra)api(barra)3(barra)action(barra)package_show?id=produccion-precios-claros---sepa-mayorista",
-    "https:(barra)(barra)datos(punto)produccion(punto)gob(punto)ar(barra)api(barra)3(barra)action(barra)package_show?id=precios-claros-sepa-mayoristas"
+    "https://datos.gob.ar/api/3/action/package_show?id=produccion-precios-claros---sepa-mayorista",
+    "https://datos.produccion.gob.ar/api/3/action/package_show?id=precios-claros-sepa-mayoristas"
 ]
 
 ZIP_MIN_PATH = "/tmp/sepa_min.zip"
