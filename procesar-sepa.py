@@ -246,7 +246,7 @@ def procesar_con_duckdb(tiene_mayorista):
     con.execute(f"""
         CREATE TABLE ref_nacional AS
         WITH may_nac AS (
-            SELECT ean, MAX(descripcion) AS nombre_may, ROUND(QUANTILE_CONT(precio_lista, 0.20), 2) AS precio_mayorista_origen
+            SELECT ean, MAX(descripcion) AS nombre_may, ROUND(QUANTILE_CONT(precio_lista, 0.05), 2) AS precio_mayorista_origen
             FROM precios_may
             GROUP BY ean
         ),
