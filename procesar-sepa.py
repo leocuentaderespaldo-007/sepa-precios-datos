@@ -1,20 +1,27 @@
 import os
 import json
+import shutil
 import zipfile
 import subprocess
 import duckdb
 
-APIS_SEPA = [
-    "https://datos.gob.ar/api/3/action/package_show?id=produccion-precios-claros---base-sepa",
-    "https://datos.produccion.gob.ar/api/3/action/package_show?id=sepa-precios"
+APIS_MINORISTA = [
+    "https:(barra)(barra)datos(punto)gob(punto)ar(barra)api(barra)3(barra)action(barra)package_show?id=produccion-precios-claros---base-sepa",
+    "https:(barra)(barra)datos(punto)produccion(punto)gob(punto)ar(barra)api(barra)3(barra)action(barra)package_show?id=sepa-precios"
 ]
 
-ZIP_PATH = "/tmp/sepa.zip"
-EXTRACT_DIR = "/tmp/sepa_data"
+APIS_MAYORISTA = [
+    "https:(barra)(barra)datos(punto)gob(punto)ar(barra)api(barra)3(barra)action(barra)package_show?id=produccion-precios-claros---sepa-mayorista",
+    "https:(barra)(barra)datos(punto)produccion(punto)gob(punto)ar(barra)api(barra)3(barra)action(barra)package_show?id=precios-claros-sepa-mayoristas"
+]
+
+ZIP_MIN_PATH = "/tmp/sepa_min.zip"
+ZIP_MAY_PATH = "/tmp/sepa_may.zip"
+EXTRACT_MIN_DIR = "/tmp/sepa_data_min"
+EXTRACT_MAY_DIR = "/tmp/sepa_data_may"
 OUTPUT_DIR = "data"
 ESTADO_FILE = f"{OUTPUT_DIR}/ultima_actualizacion.json"
 
-os.makedirs(EXTRACT_DIR, exist_ok=True)
 os.makedirs(f"{OUTPUT_DIR}/nacional", exist_ok=True)
 os.makedirs(f"{OUTPUT_DIR}/provincias", exist_ok=True)
 
@@ -38,72 +45,71 @@ def descargar_con_curl(url, destino=None):
         res = subprocess.run(cmd, capture_output=True, text=True, check=True)
         return res.stdout
 
-def obtener_url_ultimo_zip():
+def obtener_url_ultimo_zip(lista_apis, etiqueta):
     datos = None
-    for api_url in APIS_SEPA:
+    for api_url in lista_apis:
         try:
-            print(f"Consultando API: {api_url}")
+            print(f"Consultando API ({etiqueta}): {api_url}")
             raw_json = descargar_con_curl(api_url)
             datos = json.loads(raw_json)
             if datos.get("success"):
-                print("Conexión exitosa con la API.")
+                print(f"Conexión exitosa ({etiqueta}).")
                 break
         except Exception as e:
             print(f"Fallo en {api_url}: {e}")
 
     if not datos or not datos.get("success"):
-        raise RuntimeError("No se pudo conectar con ninguna API de Datos Argentina.")
+        return None, None
 
     recursos = datos["result"]["resources"]
     zips = [
         r for r in recursos
         if r.get("format", "").upper() == "ZIP" or r.get("url", "").lower().endswith(".zip")
     ]
-
     if not zips:
-        raise RuntimeError("No se encontraron archivos ZIP en el dataset de SEPA.")
+        return None, None
 
     zips.sort(key=lambda r: r.get("last_modified") or r.get("created") or "", reverse=True)
     ultimo = zips[0]
     return ultimo["url"], ultimo.get("last_modified") or ultimo.get("created") or ultimo["id"]
 
-def ya_fue_procesado(fecha_recurso):
+def ya_fue_procesado(clave_version):
     if not os.path.exists(ESTADO_FILE):
         return False
     with open(ESTADO_FILE, "r", encoding="utf-8") as f:
         estado = json.load(f)
-    return estado.get("ultima_fecha") == fecha_recurso
+    return estado.get("ultima_fecha") == clave_version
 
-def guardar_estado(fecha_recurso, url):
+def guardar_estado(clave_version, url_min, url_may):
     with open(ESTADO_FILE, "w", encoding="utf-8") as f:
-        json.dump({"ultima_fecha": fecha_recurso, "url_procesada": url}, f, indent=2)
+        json.dump({
+            "ultima_fecha": clave_version,
+            "url_minorista": url_min,
+            "url_mayorista": url_may
+        }, f, indent=2)
 
-def descargar_y_extraer(url_zip):
-    print(f"Descargando ZIP desde: {url_zip}")
-    descargar_con_curl(url_zip, destino=ZIP_PATH)
+def descargar_y_extraer(url_zip, zip_path, extract_dir):
+    shutil.rmtree(extract_dir, ignore_errors=True)
+    os.makedirs(extract_dir, exist_ok=True)
+    print(f"Descargando ZIP en {zip_path}...")
+    descargar_con_curl(url_zip, destino=zip_path)
 
-    print("Descomprimiendo archivo principal...")
-    with zipfile.ZipFile(ZIP_PATH, "r") as z:
-        z.extractall(EXTRACT_DIR)
+    with zipfile.ZipFile(zip_path, "r") as z:
+        z.extractall(extract_dir)
 
-    for root, _, files in os.walk(EXTRACT_DIR):
+    for root, _, files in os.walk(extract_dir):
         for file in files:
             if file.lower().endswith(".zip"):
                 sub_zip = os.path.join(root, file)
                 destino_sub = os.path.join(root, file[:-4])
                 with zipfile.ZipFile(sub_zip, "r") as sz:
                     sz.extractall(destino_sub)
-def procesar_con_duckdb():
-    print("Iniciando procesamiento con DuckDB...")
-    con = duckdb.connect(database=":memory:")
-    con.execute("SET memory_limit='4GB';")
-    con.execute("SET threads=4;")
-
-    cols_suc = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_csv_auto('{EXTRACT_DIR}/**/sucursales.csv', union_by_name=true, ignore_errors=true) LIMIT 1").fetchall()}
+def cargar_lote_en_duckdb(con, extract_dir, tabla_destino):
+    cols_suc = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_csv_auto('{extract_dir}/**/sucursales.csv', union_by_name=true, ignore_errors=true) LIMIT 1").fetchall()}
     col_bandera_suc = "banderas_descripcion" if "banderas_descripcion" in cols_suc else "''"
 
     con.execute(f"""
-        CREATE TABLE sucursales AS
+        CREATE OR REPLACE TEMP TABLE tmp_sucursales AS
         SELECT DISTINCT
             id_comercio,
             id_bandera,
@@ -137,57 +143,39 @@ def procesar_con_duckdb():
                 WHEN UPPER(TRIM(sucursales_provincia)) IN ('AR-T', 'TUCUMAN', 'TUCUMÁN') THEN 'AR-T'
                 ELSE NULL
             END AS provincia
-        FROM read_csv_auto('{EXTRACT_DIR}/**/sucursales.csv', union_by_name=true, ignore_errors=true)
+        FROM read_csv_auto('{extract_dir}/**/sucursales.csv', union_by_name=true, ignore_errors=true)
         WHERE sucursales_provincia IS NOT NULL;
     """)
-
-    con.execute("DELETE FROM sucursales WHERE provincia IS NULL;")
+    con.execute("DELETE FROM tmp_sucursales WHERE provincia IS NULL;")
 
     try:
         con.execute(f"""
-            CREATE TABLE comercios AS
+            CREATE OR REPLACE TEMP TABLE tmp_comercios AS
             SELECT DISTINCT
                 id_comercio,
                 id_bandera,
                 TRIM(COALESCE(comercio_bandera_nombre, comercio_razon_social, '')) AS cadena
-            FROM read_csv_auto('{EXTRACT_DIR}/**/comercio.csv', union_by_name=true, ignore_errors=true);
+            FROM read_csv_auto('{extract_dir}/**/comercio.csv', union_by_name=true, ignore_errors=true);
 
-            UPDATE sucursales
-            SET nombre_sucursal = TRIM(c.cadena || ' - ' || sucursales.nombre_sucursal)
-            FROM comercios c
-            WHERE sucursales.id_comercio = c.id_comercio
-              AND sucursales.id_bandera = c.id_bandera
+            UPDATE tmp_sucursales
+            SET nombre_sucursal = TRIM(c.cadena || ' - ' || tmp_sucursales.nombre_sucursal)
+            FROM tmp_comercios c
+            WHERE tmp_sucursales.id_comercio = c.id_comercio
+              AND tmp_sucursales.id_bandera = c.id_bandera
               AND c.cadena <> ''
-              AND POSITION(LOWER(c.cadena) IN LOWER(sucursales.nombre_sucursal)) = 0;
+              AND POSITION(LOWER(c.cadena) IN LOWER(tmp_sucursales.nombre_sucursal)) = 0;
         """)
-    except Exception as e:
-        print(f"Aviso: no se pudo cruzar comercio.csv ({e}), se mantiene sucursales_nombre.")
+    except Exception:
+        pass
 
-    con.execute("""
-        CREATE TABLE corredores AS
-        SELECT * FROM (VALUES
-            ('AR-B', 'CENTRO_IND'),
-            ('AR-C', 'CENTRO_IND'),
-            ('AR-X', 'CENTRO_IND'),
-            ('AR-S', 'CENTRO_IND'),
-            ('AR-N', 'NEA_ORIGEN'),
-            ('AR-W', 'NEA_ORIGEN'),
-            ('AR-T', 'NOA_ORIGEN'),
-            ('AR-A', 'NOA_ORIGEN'),
-            ('AR-Y', 'NOA_ORIGEN'),
-            ('AR-M', 'CUYO_ORIGEN'),
-            ('AR-J', 'CUYO_ORIGEN')
-        ) AS t(provincia, corredor);
-    """)
-
-    cols_prod = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_csv_auto('{EXTRACT_DIR}/**/productos.csv', union_by_name=true, ignore_errors=true) LIMIT 1").fetchall()}
+    cols_prod = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_csv_auto('{extract_dir}/**/productos.csv', union_by_name=true, ignore_errors=true) LIMIT 1").fetchall()}
     expr_p1 = "TRY_CAST(p.productos_precio_unitario_promo1 AS DOUBLE)" if "productos_precio_unitario_promo1" in cols_prod else "NULL::DOUBLE"
     expr_p2 = "TRY_CAST(p.productos_precio_unitario_promo2 AS DOUBLE)" if "productos_precio_unitario_promo2" in cols_prod else "NULL::DOUBLE"
     expr_l1 = "NULLIF(TRIM(CAST(p.productos_leyenda_promo1 AS VARCHAR)), '')" if "productos_leyenda_promo1" in cols_prod else "NULL::VARCHAR"
     expr_l2 = "NULLIF(TRIM(CAST(p.productos_leyenda_promo2 AS VARCHAR)), '')" if "productos_leyenda_promo2" in cols_prod else "NULL::VARCHAR"
 
     con.execute(f"""
-        CREATE TABLE precios_raw AS
+        CREATE TABLE {tabla_destino} AS
         SELECT
             LPAD(TRIM(CAST(p.id_producto AS VARCHAR)), 13, '0') AS ean,
             ANY_VALUE(p.productos_descripcion) OVER (PARTITION BY p.id_producto) AS descripcion,
@@ -200,8 +188,8 @@ def procesar_con_duckdb():
             COALESCE(c.corredor, 'INTERIOR') AS corredor,
             s.nombre_sucursal,
             s.localidad
-        FROM read_csv_auto('{EXTRACT_DIR}/**/productos.csv', union_by_name=true, ignore_errors=true) p
-        JOIN sucursales s
+        FROM read_csv_auto('{extract_dir}/**/productos.csv', union_by_name=true, ignore_errors=true) p
+        JOIN tmp_sucursales s
           ON p.id_comercio = s.id_comercio
          AND p.id_bandera = s.id_bandera
          AND p.id_sucursal = s.id_sucursal
@@ -210,28 +198,67 @@ def procesar_con_duckdb():
           AND LENGTH(TRIM(CAST(p.id_producto AS VARCHAR))) BETWEEN 8 AND 14
           AND REGEXP_MATCHES(
               UPPER(COALESCE(p.productos_descripcion, '')),
-              '(GASEOSA|AGUA |JUGO|CERVEZA|VINO|FERNET|APERITIVO|ENERGIZANTE|ISOTONICA|SOD[AE]|AMARG|SIDRA|CHAMPAGNE|WHISKY|VODKA|GIN |RON |LICOR|GALLETIT|ALFAJOR|CHOCOLAT|CARAMEL|CHICLE|GOMIT|TURRON|OBLEA|BOMBOM|BIZCOCH|BUDIN|PAN DULCE|MAGDALENA|VAINILLA|TOSTAD|SNACK|PAPAS FRIT|CHIZITO|PALITO|MANI |YERBA|CAFE|TE |MATE COCIDO|AZUCAR|EDULCORANTE|CACAO|HARINA|ARROZ|FIDEO|PASTA |POLENTA|PURE |ACEITE |VINAGRE|ACETO|SAL |MAYONESA|KETCHUP|MOSTAZA|SALSA |CONDIMENTO|ESPECIA|CALDO|SOPA|ATUN|SARDINA|CABALLA|ARVEJA|CHOCLO|LENTEJA|POROTO|GARBANZO|TOMATE|MERMELADA|DULCE DE LECHE|MIEL|CEREAL|AVENA|GRANOLA|PAN |PREPIZZA|TAPA EMPANADA|TAPA PASCUALINA|LECHE|YOGUR|MANTECA|MARGARINA|CREMA DE LECHE|QUESO|RICOTA|FLAN|POSTRE|DULCE DE BATATA|DULCE DE MEMBRILLO|JAMON|SALAME|MORTADELA|PALETA|SALCHICHA|HAMBURGUESA|MILANESA|POLLO|CARNE|ASADO|CHORIZO|MORCILLA|HUEVO|PAPA |CEBOLLA|ZANAHORIA|LECHUGA|BANANA|MANZANA|NARANJA|MANDARINA|LIMON|FRUTILLA|DURAZNO|PERA |UVA |PALTA|AJO|PIMIENTO|MORRON|ZAPALLO|BATATA|DETERGENTE|LAVANDINA|DESINFECTANTE|JABON|SUAVIZANTE|LIMPIADOR|DESODORANTE|ANTITRANSPIRANTE|SHAMPOO|ACONDICIONADOR|CREMA DENTAL|DENTIFRICO|CEPILLO DENTAL|ENJUAGUE BUCAL|TOALLA FEMENINA|TAMPON|PAÑAL|ALGODON|HISOPO|PAÑUELO|PAPEL HIGIENICO|ROLLO DE COCINA|SERVILLETA|BOLSA RESIDUO|ESPONJA|INSECTICIDA|REPELENTE|ESPIRAL|PRESERVATIVO|ANALGESICO|IBUPROFENO|PARACETAMOL|ASPIRINA|CURITA|ALCOHOL|PERVINox|ALIMENTO PERRO|ALIMENTO GATO)'
+              '(GASEOSA|GASEO|AGUA |JUGO|CERVEZA|VINO|FERNET|APERITIVO|ENERGIZANTE|ISOTONICA|SOD[AE]|AMARG|SIDRA|CHAMPAGNE|WHISKY|VODKA|GIN |RON |LICOR|GALLETIT|GALL|ALFAJOR|CHOCOLAT|CHOC|CARAMEL|CHICLE|GOMIT|TURRON|OBLEA|BOMBOM|BIZCOCH|BUDIN|PAN DULCE|MAGDALENA|VAINILLA|TOSTAD|SNACK|PAPAS FRIT|CHIZITO|PALITO|MANI |YERBA|YERB|CAFE|TE |MATE COCIDO|AZUCAR|AZUC|EDULCORANTE|CACAO|HARINA|ARROZ|FIDEO|PASTA |POLENTA|PURE|P\\.TOMATE|ACEITE |VINAGRE|ACETO|SAL |MAYONESA|KETCHUP|MOSTAZA|SALSA |CONDIMENTO|ESPECIA|CALDO|SOPA|ATUN|SARDINA|CABALLA|ARVEJA|CHOCLO|LENTEJA|POROTO|GARBANZO|TOMATE|MERMELADA|DULCE DE LECHE|MIEL|CEREAL|AVENA|GRANOLA|PAN |PREPIZZA|TAPA EMPANADA|TAPA PASCUALINA|LECHE|YOGUR|MANTECA|MARGARINA|CREMA DE LECHE|QUESO|RICOTA|FLAN|POSTRE|DULCE DE BATATA|DULCE DE MEMBRILLO|JAMON|SALAME|MORTADELA|PALETA|SALCHICHA|HAMBURGUESA|MILANESA|POLLO|CARNE|ASADO|CHORIZO|MORCILLA|HUEVO|PAPA |CEBOLLA|ZANAHORIA|LECHUGA|BANANA|MANZANA|NARANJA|MANDARINA|LIMON|FRUTILLA|DURAZNO|PERA |UVA |PALTA|AJO|PIMIENTO|MORRON|ZAPALLO|BATATA|DETERGENTE|DETERG|LAVANDINA|LAVAND|DESINFECTANTE|JABON|SUAVIZANTE|LIMPIADOR|DESODORANTE|DESOD|ANTITRANSPIRANTE|SHAMPOO|SHAMP|ACONDICIONADOR|CREMA DENTAL|DENTIFRICO|CEPILLO DENTAL|ENJUAGUE BUCAL|TOALLA FEMENINA|TAMPON|PAÑAL|ALGODON|HISOPO|PAÑUELO|PAPEL HIGIENICO|ROLLO DE COCINA|SERVILLETA|BOLSA RESIDUO|ESPONJA|INSECTICIDA|REPELENTE|ESPIRAL|PRESERVATIVO|ANALGESICO|IBUPROFENO|PARACETAMOL|ASPIRINA|CURITA|ALCOHOL|PERVINOX|ALIMENTO PERRO|ALIMENTO GATO)'
           )
           AND NOT REGEXP_MATCHES(
               UPPER(COALESCE(p.productos_descripcion, '')),
               '(AURICULAR|PARLANTE|RADIO|TELEVISOR|SMART TV|CELULAR|NOTEBOOK|TABLET|HELADERA|LAVARROPAS|MICROONDAS|AIRE ACONDICIONADO|VENTILADOR|ESTUFA|CALEFACTOR|SECADOR|PLANCHA|LICUADORA|BATIDORA|CAFETERA|TOSTADORA|FREIDORA|ASPIRADORA|MOUSE|TECLADO|CABLE|CARGADOR|JOYSTICK|IMPRESORA|MOTOSIERRA|TALADRO|AMOLADORA|LIJADORA|DESTORNILLADOR|MARTILLO|TUBO|CARRETILLA|PINTURA|ESMALTE|BARNIZ|NEUMATICO|CUBIERTA|LLANTA|ACEITE MOTOR|LAVAPARABRISA|SILICONA AER|BATERIA AUTO|REMERA|PANTALON|SHORT|MUSCULOSA|GUARDAPOLVO|JEAN|BUZO|CAMPERA|ZAPATILLA|ZAPATO|OJOTA|SANDALIA|BOXER|CORPIÑO|TELA |SABANA|ACOLCHADO|FRAZADA|ALMOHADA|TOALLA |TOALLON|REPASADOR|CORTINA|MANTEL|SILLON|COLCHON|SOMMIER|PLACARD|ESTANTERIA|BICICLETA|MONOPATIN|PILETA|INFLABLE|BOTE|CARPA|GAZEBO|REPOSERA|VALIJA|MOCHILA|CARTUCHERA|JUGUETE|MUÑECA|GABBY|BUSHI|GLOBO|PULSERA|ADORNO|VASO |VASOS |PLATO |PLATOS |COPA |COPAS |TAZA |TAZAS |JARRO |CUBIERTO|TENEDOR|CUCHILLO|CUCHARA|OLLA |SARTEN|CACEROLA|BIFERA|PAVA |TERMO |BOMBILLA|ASADERA|FUENTE VIDRIO|HERMETICO|TUPPER|ESCURRIDOR|CESTO|BALDE |MOPA |ESCOBILLON|TENDER|PERCHA)'
           );
     """)
+    def procesar_con_duckdb(tiene_mayorista):
+    print("Iniciando procesamiento con DuckDB (Minorista + Mayorista)...")
+    con = duckdb.connect(database=":memory:")
+    con.execute("SET memory_limit='4GB';")
+    con.execute("SET threads=4;")
+
+    con.execute("""
+        CREATE TABLE corredores AS
+        SELECT * FROM (VALUES
+            ('AR-B', 'CENTRO_IND'), ('AR-C', 'CENTRO_IND'), ('AR-X', 'CENTRO_IND'), ('AR-S', 'CENTRO_IND'),
+            ('AR-N', 'NEA_ORIGEN'), ('AR-W', 'NEA_ORIGEN'),
+            ('AR-T', 'NOA_ORIGEN'), ('AR-A', 'NOA_ORIGEN'), ('AR-Y', 'NOA_ORIGEN'),
+            ('AR-M', 'CUYO_ORIGEN'), ('AR-J', 'CUYO_ORIGEN')
+        ) AS t(provincia, corredor);
+    """)
+
+    cargar_lote_en_duckdb(con, EXTRACT_MIN_DIR, "precios_min")
+
+    if tiene_mayorista:
+        cargar_lote_en_duckdb(con, EXTRACT_MAY_DIR, "precios_may")
+    else:
+        con.execute("CREATE TABLE precios_may AS SELECT * FROM precios_min WHERE 1=0;")
 
     con.execute(f"""
         CREATE TABLE ref_nacional AS
+        WITH may_nac AS (
+            SELECT ean, MAX(descripcion) AS nombre_may, ROUND(QUANTILE_CONT(precio_lista, 0.20), 2) AS precio_mayorista_origen
+            FROM precios_may
+            GROUP BY ean
+        ),
+        min_nac AS (
+            SELECT
+                ean,
+                MAX(descripcion) AS nombre,
+                ROUND(QUANTILE_CONT(precio_lista, 0.25) FILTER (WHERE corredor = 'CENTRO_IND'), 2) AS ref_centro,
+                ROUND(QUANTILE_CONT(precio_lista, 0.25) FILTER (WHERE corredor IN ('NEA_ORIGEN', 'NOA_ORIGEN', 'CUYO_ORIGEN')), 2) AS ref_regional,
+                ROUND(QUANTILE_CONT(precio_lista, 0.15), 2) AS precio_base_origen
+            FROM precios_min
+            GROUP BY ean
+            HAVING COUNT(*) >= 3
+        )
         SELECT
-            ean,
-            MAX(descripcion) AS nombre,
-            ROUND(QUANTILE_CONT(precio_lista, 0.25) FILTER (WHERE corredor = 'CENTRO_IND'), 2) AS ref_centro,
-            ROUND(QUANTILE_CONT(precio_lista, 0.25) FILTER (WHERE corredor IN ('NEA_ORIGEN', 'NOA_ORIGEN', 'CUYO_ORIGEN')), 2) AS ref_regional,
-            ROUND(QUANTILE_CONT(precio_lista, 0.15), 2) AS precio_base_origen
-        FROM precios_raw
-        GROUP BY ean
-        HAVING COUNT(*) >= 15;
+            COALESCE(m.ean, y.ean) AS ean,
+            COALESCE(m.nombre, y.nombre_may) AS nombre,
+            m.ref_centro,
+            m.ref_regional,
+            COALESCE(m.precio_base_origen, y.precio_mayorista_origen) AS precio_base_origen,
+            y.precio_mayorista_origen
+        FROM min_nac m
+        FULL OUTER JOIN may_nac y ON m.ean = y.ean;
 
         COPY ref_nacional TO '{OUTPUT_DIR}/nacional/referencia_origen.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
     """)
+
     con.execute("""
         CREATE TABLE lista_provincial AS
         SELECT
@@ -240,12 +267,11 @@ def procesar_con_duckdb():
             ROUND(MEDIAN(p.precio_lista), 2) AS precio_lista_local,
             ROUND(((MEDIAN(p.precio_lista) - n.precio_base_origen) / NULLIF(n.precio_base_origen, 0)) * 100, 1) AS brecha_vs_origen_pct,
             COUNT(*) AS bocas_relevadas
-        FROM precios_raw p
+        FROM precios_min p
         JOIN ref_nacional n ON p.ean = n.ean
         GROUP BY p.provincia, p.ean, n.precio_base_origen;
     """)
-
-    provincias = [r[0] for r in con.execute("SELECT DISTINCT provincia FROM lista_provincial").fetchall()]
+    provincias = [r[0] for r in con.execute("SELECT DISTINCT provincia FROM lista_provincial UNION SELECT DISTINCT provincia FROM precios_may").fetchall()]
     for prov in provincias:
         prov_dir = f"{OUTPUT_DIR}/provincias/{prov}"
         os.makedirs(prov_dir, exist_ok=True)
@@ -256,6 +282,23 @@ def procesar_con_duckdb():
                 FROM lista_provincial
                 WHERE provincia = '{prov}'
             ) TO '{prov_dir}/lista_local.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
+        """)
+
+        con.execute(f"""
+            COPY (
+                SELECT
+                    m.ean,
+                    MAX(m.descripcion) AS nombre,
+                    ARG_MIN(m.nombre_sucursal, m.precio_lista) AS comercio_mayorista,
+                    ARG_MIN(m.localidad, m.precio_lista) AS localidad,
+                    ROUND(MIN(m.precio_lista), 2) AS precio_mayorista_local,
+                    l.precio_lista_local AS precio_minorista_plaza,
+                    ROUND(((l.precio_lista_local - MIN(m.precio_lista)) / NULLIF(l.precio_lista_local, 0)) * 100, 1) AS ahorro_vs_minorista_pct
+                FROM precios_may m
+                LEFT JOIN lista_provincial l ON m.provincia = l.provincia AND m.ean = l.ean
+                WHERE m.provincia = '{prov}'
+                GROUP BY m.ean, l.precio_lista_local
+            ) TO '{prov_dir}/mayoristas_local.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
         """)
 
         con.execute(f"""
@@ -278,7 +321,7 @@ def procesar_con_duckdb():
                             p.leyenda1,
                             p.leyenda2
                         ) AS texto_promo
-                    FROM precios_raw p
+                    FROM precios_min p
                     JOIN lista_provincial l ON p.provincia = l.provincia AND p.ean = l.ean
                     WHERE p.provincia = '{prov}'
                 )
@@ -301,13 +344,26 @@ def procesar_con_duckdb():
             ) TO '{prov_dir}/radar_ofertas.json.gz' (FORMAT JSON, ARRAY true, COMPRESSION GZIP);
         """)
 
-    print(f"Listo. Se actualizaron {len(provincias)} provincias en formato .json.gz.")
+    print(f"Listo. Se actualizaron {len(provincias)} provincias con datos minoristas y mayoristas.")
 
 if __name__ == "__main__":
-    url_zip, fecha_recurso = obtener_url_ultimo_zip()
-    if ya_fue_procesado(fecha_recurso):
-        print(f"Sin cambios: la lista ({fecha_recurso}) ya fue procesada anteriormente.")
+    url_min, fecha_min = obtener_url_ultimo_zip(APIS_MINORISTA, "Minorista")
+    if not url_min:
+        raise RuntimeError("No se pudo obtener el ZIP minorista de SEPA.")
+
+    url_may, fecha_may = obtener_url_ultimo_zip(APIS_MAYORISTA, "Mayorista")
+    clave_version = f"{fecha_min}|{fecha_may or 'sin_may'}"
+
+    if ya_fue_procesado(clave_version):
+        print(f"Sin cambios: la versión ({clave_version}) ya fue procesada.")
     else:
-        descargar_y_extraer(url_zip)
-        procesar_con_duckdb()
-        guardar_estado(fecha_recurso, url_zip)
+        descargar_y_extraer(url_min, ZIP_MIN_PATH, EXTRACT_MIN_DIR)
+        tiene_may = False
+        if url_may:
+            try:
+                descargar_y_extraer(url_may, ZIP_MAY_PATH, EXTRACT_MAY_DIR)
+                tiene_may = True
+            except Exception as e:
+                print(f"Aviso: falló descarga mayorista ({e}), continuando solo con minorista.")
+        procesar_con_duckdb(tiene_may)
+        guardar_estado(clave_version, url_min, url_may)
